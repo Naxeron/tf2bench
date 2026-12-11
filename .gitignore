@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+.ruff_cache/
+
+# Benchmark output and scratch sessions
+results/
+.probe/
+
+# Third-party demo files are downloaded, not committed
+demos/*.dem

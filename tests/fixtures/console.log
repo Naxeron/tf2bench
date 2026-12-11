@@ -1,0 +1,140 @@
+TF2BENCH_BEGIN 
+preset=low 
+packet_rate=standard 
+snapshot_buffer=auto 
+packet_size=large 
+bandwidth=6.0Mbps 
+download=custom 
+lod=low 
+lighting=ultra 
+shading=high 
+phong=rim 
+shadows=medium 
+flashlight=off 
+effects=very_low 
+tracers=low 
+water=ultra 
+post_processing=off 
+color_filter=off 
+pyrovision=low 
+romevision=off 
+motion_blur=off 
+anti_aliasing=off 
+characters=medium 
+decals=low 
+decals_models=low 
+decals_art=on 
+sprays=keep 
+gibs=off 
+sillygibs=auto 
+props=low 
+ragdolls=medium 
+3dsky=on 
+jigglesbones=off 
+sheens_speed=slow 
+sheens_tint=high 
+texture_quality=ultra 
+texture_filter=aniso16x 
+ropes=low 
+fpscap=unlimited 
+vsync=off 
+hud_player_model=on 
+hud_server_text=off 
+hud_contracts=custom 
+hud_panels=high 
+hud_avatars=everyone 
+match_hud=on 
+messages=on 
+killfeed=on 
+killstreaks=low 
+hud_achievement=on 
+console=on 
+htmlmotd=off 
+outlines=ultra 
+dynamic_background=off 
+sound=low 
+voice_chat=on 
+party_mode=open 
+logo=on 
+TF2BENCH_LEVELS 
+Cannot figure out which search path sound/physics/metal/metal_grenade_roll_loop1.wav came from. Not playing.
+Cannot figure out which search path sound/weapons/timer.wav came from. Not playing.
+Cannot figure out which search path sound/items/pyro_guitar_solo_with_verb.wav came from. Not playing.
+Cannot figure out which search path sound/player/sniper_taunt_hawk.wav came from. Not playing.
+Cannot figure out which search path sound/player/taunt_pyro_twirl.wav came from. Not playing.
+Cannot figure out which search path sound/player/taunt_yeti_standee_spy_swing1.wav came from. Not playing.
+Cannot figure out which search path sound/player/taunt_yeti_standee_spy_swing2.wav came from. Not playing.
+Cannot figure out which search path sound/player/cyoa_pda_dial1.wav came from. Not playing.
+Cannot figure out which search path sound/player/cyoa_pda_dial2.wav came from. Not playing.
+Cannot figure out which search path sound/player/cyoa_pda_dial3.wav came from. Not playing.
+Cannot figure out which search path sound/player/cyoa_pda_dial4.wav came from. Not playing.
+Cannot figure out which search path sound/player/cyoa_pda_dial5.wav came from. Not playing.
+Cannot figure out which search path sound/ui/quest_status_complete.wav came from. Not playing.
+Cannot figure out which search path sound/vo/taunts/pyro/pyro_highfive_success03.mp3 came from. Not playing.
+Cannot figure out which search path sound/weapons/shotgun_cock.wav came from. Not playing.
+Cannot figure out which search path sound/weapons/airstrike_fail.wav came from. Not playing.
+Cannot figure out which search path sound/vo/halloween_eyeball/eyeball_biglaugh02.mp3 came from. Not playing.
+Cannot figure out which search path sound/physics/metal/metal_grenade_roll_loop1.wav came from. Not playing.
+Cannot figure out which search path sound/weapons/timer.wav came from. Not playing.
+Cannot figure out which search path sound/items/pyro_guitar_solo_with_verb.wav came from. Not playing.
+Cannot figure out which search path sound/player/sniper_taunt_hawk.wav came from. Not playing.
+Cannot figure out which search path sound/player/taunt_pyro_twirl.wav came from. Not playing.
+Cannot figure out which search path sound/player/taunt_yeti_standee_spy_swing1.wav came from. Not playing.
+Cannot figure out which search path sound/player/taunt_yeti_standee_spy_swing2.wav came from. Not playing.
+Cannot figure out which search path sound/player/cyoa_pda_dial1.wav came from. Not playing.
+Cannot figure out which search path sound/player/cyoa_pda_dial2.wav came from. Not playing.
+Cannot figure out which search path sound/player/cyoa_pda_dial3.wav came from. Not playing.
+Cannot figure out which search path sound/player/cyoa_pda_dial4.wav came from. Not playing.
+Cannot figure out which search path sound/player/cyoa_pda_dial5.wav came from. Not playing.
+Cannot figure out which search path sound/ui/quest_status_complete.wav came from. Not playing.
+Cannot figure out which search path sound/vo/taunts/pyro/pyro_highfive_success03.mp3 came from. Not playing.
+Cannot figure out which search path sound/weapons/shotgun_cock.wav came from. Not playing.
+Cannot figure out which search path sound/weapons/airstrike_fail.wav came from. Not playing.
+Cannot figure out which search path sound/vo/halloween_eyeball/eyeball_biglaugh02.mp3 came from. Not playing.
+*** DEMOMAN CONFIG LOADED *** 
+TF2BENCH_GO 
+'app/game_overrides.cfg' not present; not executing.
+'overrides/demoman.cfg' not present; not executing.
+'app/demoman.cfg' not present; not executing.
+Redownloading all lightmaps
+Cannot figure out which search path sound/physics/metal/metal_grenade_roll_loop1.wav came from. Not playing.
+Cannot figure out which search path sound/weapons/timer.wav came from. Not playing.
+Cannot figure out which search path sound/items/pyro_guitar_solo_with_verb.wav came from. Not playing.
+Cannot figure out which search path sound/player/sniper_taunt_hawk.wav came from. Not playing.
+Cannot figure out which search path sound/player/taunt_pyro_twirl.wav came from. Not playing.
+Cannot figure out which search path sound/player/taunt_yeti_standee_spy_swing1.wav came from. Not playing.
+Cannot figure out which search path sound/player/taunt_yeti_standee_spy_swing2.wav came from. Not playing.
+Cannot figure out which search path sound/player/cyoa_pda_dial1.wav came from. Not playing.
+Cannot figure out which search path sound/player/cyoa_pda_dial2.wav came from. Not playing.
+Cannot figure out which search path sound/player/cyoa_pda_dial3.wav came from. Not playing.
+Cannot figure out which search path sound/player/cyoa_pda_dial4.wav came from. Not playing.
+Cannot figure out which search path sound/player/cyoa_pda_dial5.wav came from. Not playing.
+Cannot figure out which search path sound/ui/quest_status_complete.wav came from. Not playing.
+Cannot figure out which search path sound/weapons/shotgun_cock.wav came from. Not playing.
+Cannot figure out which search path sound/weapons/airstrike_fail.wav came from. Not playing.
+Cannot figure out which search path sound/physics/metal/metal_grenade_roll_loop1.wav came from. Not playing.
+Cannot figure out which search path sound/weapons/timer.wav came from. Not playing.
+Cannot figure out which search path sound/items/pyro_guitar_solo_with_verb.wav came from. Not playing.
+Cannot figure out which search path sound/player/sniper_taunt_hawk.wav came from. Not playing.
+Cannot figure out which search path sound/player/taunt_pyro_twirl.wav came from. Not playing.
+Cannot figure out which search path sound/player/taunt_yeti_standee_spy_swing1.wav came from. Not playing.
+Cannot figure out which search path sound/player/taunt_yeti_standee_spy_swing2.wav came from. Not playing.
+Cannot figure out which search path sound/player/cyoa_pda_dial1.wav came from. Not playing.
+Cannot figure out which search path sound/player/cyoa_pda_dial2.wav came from. Not playing.
+Cannot figure out which search path sound/player/cyoa_pda_dial3.wav came from. Not playing.
+Cannot figure out which search path sound/player/cyoa_pda_dial4.wav came from. Not playing.
+Cannot figure out which search path sound/player/cyoa_pda_dial5.wav came from. Not playing.
+Cannot figure out which search path sound/ui/quest_status_complete.wav came from. Not playing.
+Cannot figure out which search path sound/weapons/shotgun_cock.wav came from. Not playing.
+Cannot figure out which search path sound/weapons/airstrike_fail.wav came from. Not playing.
+*** DEMOMAN CONFIG LOADED *** 
+TF2BENCH_GO 
+'app/game_overrides.cfg' not present; not executing.
+'overrides/demoman.cfg' not present; not executing.
+'app/demoman.cfg' not present; not executing.
+Redownloading all lightmaps
+TF2BENCH_PRE_1 
+TF2BENCH_START_1 
+TF2BENCH_END_1 ghost of lockout connected
+TF2BENCH_DONE 
+Demo playback finished ( 75.0 seconds, 30369 render frames, 404.91 fps).
