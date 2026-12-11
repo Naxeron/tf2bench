@@ -249,6 +249,33 @@ class ModStagingAndVprofOverlayTest(unittest.TestCase):
         self.assertIn(str(temp_hud), restored)
         self.assertFalse(temp_hud.exists())
 
+    def test_strip_conflicting_preloader_args_and_overlay_stub(self):
+        # Known casual-pre-loader +exec w/config.cfg and +map/+map_background are stripped.
+        cleaned, stripped = launch.strip_conflicting_user_args(
+            ["-vulkan", "+exec", "w/config.cfg", "-novid", "+map", "itemtest", "+exec", "mybinds.cfg"],
+            self.ctx.inst.tf_dir,
+        )
+        self.assertEqual(cleaned, ["-vulkan", "-novid", "+exec", "mybinds.cfg"])
+        self.assertEqual(stripped, ["+exec w/config.cfg", "+map itemtest"])
+
+        # Custom cfg on disk containing a map command is also stripped; commented map is kept.
+        (self.ctx.inst.tf_dir / "cfg" / "preload_custom.cfg").write_text("map itemtest; wait 10; disconnect\n")
+        (self.ctx.inst.tf_dir / "cfg" / "safe_binds.cfg").write_text("// map itemtest\nbind q lastinv\n")
+        cleaned2, stripped2 = launch.strip_conflicting_user_args(
+            ["-vulkan", "+exec", "preload_custom", "+exec", "safe_binds"],
+            self.ctx.inst.tf_dir,
+        )
+        self.assertEqual(cleaned2, ["-vulkan", "+exec", "safe_binds"])
+        self.assertEqual(stripped2, ["+exec preload_custom"])
+
+        # build_overlay also plants a no-op cfg/w/config.cfg stub to neutralize autoexec invocations.
+        overlay = self.root / "ov_stub"
+        demo_path = _write_demo(self.root / "stub.dem")
+        hdr = demo.read_header(demo_path)
+        bench.build_overlay(self.ctx, bench.BenchSpec(demo=demo_path), overlay, hdr, 200, 4800)
+        self.assertTrue((overlay / "cfg" / "w" / "config.cfg").is_file())
+        self.assertNotIn("map ", (overlay / "cfg" / "w" / "config.cfg").read_text())
+
 
 class CliExtensionTest(unittest.TestCase):
     def test_parses_mod_vprof_profile_and_compare(self):

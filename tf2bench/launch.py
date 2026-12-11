@@ -12,6 +12,7 @@ group (schedbench does, a terminal's Ctrl-C does) then reaches the game as well.
 from __future__ import annotations
 
 import os
+import re
 import signal
 import subprocess
 import time
@@ -25,6 +26,48 @@ from .errors import ConfigError
 OVERLAY_MARK = "tf2bench-overlay"       # appears in the game's command line; identifies our launches
 UNSET_ENV = ("MANGOHUD_CONFIG", "DISABLE_MANGOHUD")
 SOURCE_CMDLINE_MAX = 512                 # Source's CCommandLine::CreateCmdLine hard ceiling (bytes)
+_PRELOADER_CFGS = frozenset({"w/config", "w/config.cfg"})
+_MAP_CMD_RE = re.compile(r"(?im)^\s*(?:map|map_background)\s+\S")
+
+
+def _cfg_loads_map(tf_dir: Path | None, cfg_arg: str) -> bool:
+    """True when ``cfg_arg`` is a known casual-pre-loader cfg or a local cfg that starts a map."""
+    norm = cfg_arg.strip().replace("\\", "/").lstrip("/").lower()
+    if norm in _PRELOADER_CFGS:
+        return True
+    if tf_dir is None:
+        return False
+    rel = norm if norm.endswith(".cfg") else f"{norm}.cfg"
+    cfg_path = tf_dir / "cfg" / rel
+    if not cfg_path.is_file():
+        return False
+    try:
+        text = re.sub(r"//[^\n]*", "", cfg_path.read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        return False
+    return bool(_MAP_CMD_RE.search(text))
+
+
+def strip_conflicting_user_args(user_args: Sequence[str], tf_dir: Path | None = None) -> tuple[list[str], list[str]]:
+    """Remove startup map-preload args (e.g. casual-pre-loader's ``+exec w/config.cfg``) that race ``playdemo``."""
+    cleaned: list[str] = []
+    stripped: list[str] = []
+    i = 0
+    n = len(user_args)
+    while i < n:
+        tok = user_args[i]
+        low = tok.lower()
+        if low in ("+map", "+map_background") and i + 1 < n:
+            stripped.append(f"{tok} {user_args[i + 1]}")
+            i += 2
+            continue
+        if low == "+exec" and i + 1 < n and _cfg_loads_map(tf_dir, user_args[i + 1]):
+            stripped.append(f"{tok} {user_args[i + 1]}")
+            i += 2
+            continue
+        cleaned.append(tok)
+        i += 1
+    return cleaned, stripped
 
 
 @dataclass(frozen=True)

@@ -294,6 +294,10 @@ def build_overlay(ctx: Context, spec: BenchSpec, overlay: Path, header: demo_fil
     (cfg_dir / "overrides" / "game_overrides.cfg").write_text(
         existing.rstrip("\n") + f"\necho {markers.token('GO')}\n", encoding="utf-8")
 
+    # Neutralize casual-pre-loader's cfg/w/config.cfg (map itemtest; disconnect) even if invoked via autoexec.cfg.
+    (cfg_dir / "w").mkdir(exist_ok=True)
+    (cfg_dir / "w" / "config.cfg").write_text("// Disabled by tf2bench overlay during demo playback.\n", encoding="utf-8")
+
     lines = [f"echo {markers.token('BEGIN')}", "module_levels", f"echo {markers.token('LEVELS', 1)}"]
     lines += [f"{name} {value}" for name, value in first.cvars.items()]
     if spec.mute and steam.IS_WINDOWS:
@@ -472,7 +476,8 @@ def run_launch(ctx: Context, spec: BenchSpec, session_dir: Path, progress: Progr
         config_path.write_text(config_text, encoding="utf-8")
         if work_dir != session_dir:
             (session_dir / "mangohud.conf").write_text(config_text, encoding="utf-8")
-        user_args = spec.launch_args if spec.launch_args is not None else ctx.launch_options.args
+        raw_user_args = spec.launch_args if spec.launch_args is not None else ctx.launch_options.args
+        user_args, stripped_preload_args = launch.strip_conflicting_user_args(raw_user_args, ctx.inst.tf_dir)
         user_env = (spec.launch_env if spec.launch_env is not None
                     else ({} if spec.launch_args is not None else ctx.launch_options.env))
         # Silence through SDL's dummy audio device: the engine still mixes every sound, nothing is heard.
@@ -495,6 +500,10 @@ def run_launch(ctx: Context, spec: BenchSpec, session_dir: Path, progress: Progr
     started_at, started_epoch = _utc_now(), time.time()
     began = time.monotonic()
     warnings: list[str] = []
+    if stripped_preload_args:
+        warnings.append(
+            f"ignored map-preload launch option(s) during benchmark: {', '.join(stripped_preload_args)}"
+        )
     if not steam.IS_WINDOWS and "-vulkan" not in (*user_args, *spec.extra_args):
         warnings.append("launch options do not include -vulkan; MangoHud's Vulkan layer only captures frames with -vulkan")
     error: str | None = None
