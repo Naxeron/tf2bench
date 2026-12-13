@@ -42,6 +42,22 @@ python3 -m tf2bench run --launches 3 --passes 2               # repeat for a spr
 python3 -m tf2bench modules                                   # modules, levels, your values
 ```
 
+## Startup and demo load times
+
+```sh
+python3 -m tf2bench loadtime run --demo swift.dem --mute                    # startup + cold + warm reload (~25 s)
+python3 -m tf2bench loadtime run --demo swift.dem --demo suijin.dem --mute  # also measures cross-map load
+python3 -m tf2bench loadtime run --demo swift.dem --mute --profile          # sub-ms COM_TimestampedLog breakdown
+python3 -m tf2bench loadtime run --startup-only --keep-preloader --mute     # real daily startup incl. preloader
+python3 -m tf2bench loadtime compare --demo swift.dem --pairs 3 --mute --cvar mod_dynamicunloadtex=0
+python3 -m tf2bench loadtime inspect results/loadtime-...                   # summarize a saved timestamped.log
+python3 -m tf2bench loadtime diff results/base results/cand                 # phase-by-phase timelog diff
+```
+
+`loadtime` does not require MangoHud and stops each demo at tick 20 (~0.3 s). With `--profile`,
+`-profile` captures Source's `timestamped.log` into the run directory and restores the game folder
+via the file guard.
+
 ## Find the best settings
 
 ```sh

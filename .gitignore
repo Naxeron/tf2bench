@@ -9,6 +9,7 @@ dist/
 # Benchmark output and scratch sessions
 results/
 .probe/
+backups/
 
 # Third-party demo files are downloaded, not committed
 demos/*.dem

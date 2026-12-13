@@ -46,9 +46,11 @@ class Mastercomfig:
 
 
 def find_vpk(tf_dir: Path) -> Path:
-    """Locate the VPK that carries mastercomfig's core config in ``tf/custom``."""
+    """Locate the VPK or loose custom folder that carries mastercomfig's core config in ``tf/custom``."""
     custom = tf_dir / "custom"
-    candidates = sorted(custom.glob("*.vpk")) if custom.is_dir() else []
+    if not custom.is_dir():
+        raise ConfigError(f"No mastercomfig found in {custom}. Install mastercomfig first (https://comfig.app).")
+    candidates = sorted(custom.glob("*.vpk"))
     candidates.sort(key=lambda p: (p.name != "mastercomfig-base.vpk", p.name))
     for path in candidates:
         try:
@@ -56,7 +58,10 @@ def find_vpk(tf_dir: Path) -> Path:
                 return path
         except (ValueError, OSError):
             continue
-    raise ConfigError(f"No mastercomfig VPK found in {custom}. Install mastercomfig first (https://comfig.app).")
+    for path in sorted(p for p in custom.iterdir() if p.is_dir()):
+        if (path / _COMFIG).is_file():
+            return path
+    raise ConfigError(f"No mastercomfig found in {custom}. Install mastercomfig first (https://comfig.app).")
 
 
 def parse_assignments(text: str) -> dict[str, str]:
@@ -105,10 +110,28 @@ def _extract_constraints(text: str, modules: dict[str, list[str]]) -> tuple[tupl
 
 
 def load(vpk_path: Path) -> Mastercomfig:
-    vpk = VpkFile(vpk_path)
-    if _COMFIG not in vpk:
-        raise ConfigError(f"{vpk_path} does not contain {_COMFIG}")
-    text = vpk.read_text(_COMFIG)
+    if vpk_path.is_dir():
+        comfig_file = vpk_path / _COMFIG
+        if not comfig_file.is_file():
+            raise ConfigError(f"{vpk_path} does not contain {_COMFIG}")
+        text = comfig_file.read_text(encoding="utf-8", errors="replace")
+        echo_file = vpk_path / "cfg" / "comfig" / "echo.cfg"
+        echo_text = echo_file.read_text(encoding="utf-8", errors="replace") if echo_file.is_file() else ""
+        preset_files = {
+            p.stem: p.read_text(encoding="utf-8", errors="replace")
+            for p in sorted((vpk_path / "cfg" / "presets").glob("*.cfg"))
+        } if (vpk_path / "cfg" / "presets").is_dir() else {}
+    else:
+        vpk = VpkFile(vpk_path)
+        if _COMFIG not in vpk:
+            raise ConfigError(f"{vpk_path} does not contain {_COMFIG}")
+        text = vpk.read_text(_COMFIG)
+        echo_text = vpk.read_text("cfg/comfig/echo.cfg") if "cfg/comfig/echo.cfg" in vpk else ""
+        preset_files = {
+            name[len("cfg/presets/"):-len(".cfg")]: vpk.read_text(name)
+            for name in vpk.names()
+            if name.startswith("cfg/presets/") and name.endswith(".cfg")
+        }
     modules: dict[str, list[str]] = {}
     for module, level in _SELECTOR.findall(text):
         levels = modules.setdefault(module, [])
@@ -123,15 +146,13 @@ def load(vpk_path: Path) -> Mastercomfig:
                     if module in modules and echoed != module}
     constraints = _extract_constraints(text, modules)
     version = "unknown"
-    if "cfg/comfig/echo.cfg" in vpk:
-        match = _VERSION.search(vpk.read_text("cfg/comfig/echo.cfg"))
-        if match:
-            version = match.group(1)
-    presets = {}
-    for name in vpk.names():
-        if name.startswith("cfg/presets/") and name.endswith(".cfg"):
-            known = {m: lv for m, lv in parse_assignments(vpk.read_text(name)).items() if m in modules}
-            presets[name[len("cfg/presets/"):-len(".cfg")]] = known
+    match = _VERSION.search(echo_text)
+    if match:
+        version = match.group(1)
+    presets = {
+        preset_name: {m: lv for m, lv in parse_assignments(preset_text).items() if m in modules}
+        for preset_name, preset_text in preset_files.items()
+    }
     return Mastercomfig(vpk_path, version, {m: tuple(lv) for m, lv in modules.items()}, defaults, presets,
                         echo_aliases, constraints)
 
@@ -157,7 +178,16 @@ def read_user_config(tf_dir: Path) -> UserConfig:
     modules_path = tf_dir / "cfg" / "overrides" / "modules.cfg"
     text = modules_path.read_text(encoding="utf-8", errors="replace") if modules_path.is_file() else ""
     preset = None
-    # The comfig.app writes its hook under tf/custom/*/cfg/app; a hand-written override runs after it.
+    # The comfig.app writes its hook under tf/custom/*/cfg/app (or packed in a VPK); a hand-written override runs after it.
+    custom_dir = tf_dir / "custom"
+    if custom_dir.is_dir():
+        for vpk_path in sorted(custom_dir.glob("*.vpk")):
+            try:
+                archive = VpkFile(vpk_path)
+                if "cfg/app/setup_hook.cfg" in archive:
+                    preset = parse_assignments(archive.read_text("cfg/app/setup_hook.cfg")).get("preset", preset)
+            except (ValueError, OSError):
+                continue
     hooks = sorted(tf_dir.glob("custom/*/cfg/app/setup_hook.cfg")) + [tf_dir / "cfg" / "app" / "setup_hook.cfg",
                                                                   tf_dir / "cfg" / "overrides" / "setup_hook.cfg"]
     for hook in hooks:

@@ -17,7 +17,8 @@ from pathlib import Path
 import tomllib
 from importlib import resources
 
-from . import __version__, bench, demo as demo_files, guard, launch, protocol, report, space, stats, steam, vprof
+from . import (__version__, bench, demo as demo_files, guard, launch, loadtime,
+               protocol, report, space, stats, steam, timelog, vprof)
 from .capture import mangohud
 from .errors import ConfigError, Tf2benchError
 from .optimize import mathx, runner, strategy
@@ -713,6 +714,10 @@ def cmd_restore(_args: argparse.Namespace) -> int:
     if leftover.exists():
         leftover.unlink()
         print(f"removed {leftover.name} from the game folder")
+    leftover_tl = ctx.inst.game_root / "timestamped.log"
+    if leftover_tl.exists():
+        leftover_tl.unlink()
+        print(f"removed {leftover_tl.name} from the game root")
     if ctx.inst.flatpak_home is not None:
         scratch = ctx.inst.flatpak_home / ".cache" / "tf2bench"
         if scratch.exists():
@@ -726,6 +731,168 @@ def cmd_restore(_args: argparse.Namespace) -> int:
     print("restored: " + ", ".join(recovered) if recovered else "nothing to restore; your files are as you left them")
     return 0
 
+
+
+# ---------------------------------------------------------------- loadtime
+
+
+def _loadtime_progress(event: str, data: dict) -> None:
+    if event == "launch":
+        log(f"launch {data['number']}/{data['of']}: starting the game")
+    elif event == "pair_launch":
+        log(f"pair {data['pair']}/{data['of']} [{data['side']}]: starting the game")
+    elif event == "exec":
+        log(f"  exec reached after {data['seconds']:.2f} s")
+    elif event == "menu":
+        log(f"  menu ready after {data['seconds']:.2f} s")
+    elif event == "demo_loaded":
+        sec = f"{data['seconds']:.2f} s" if data.get("seconds") is not None else "?"
+        kind = f" ({data['kind']})" if data.get("kind") else ""
+        log(f"  demo {data['index']}/{data['of']}{kind} loaded in {sec}")
+    elif event == "stopped":
+        log(f"  game stopped in {data['seconds']:.1f} s")
+    elif event == "interrupted":
+        log("  interrupted, stopping the game and restoring your files")
+
+
+def _resolve_load_demos(raw_demos: list[str] | None, startup_only: bool) -> tuple[Path, ...]:
+    if startup_only:
+        return ()
+    if raw_demos:
+        return tuple(resolve_demo(d) for d in raw_demos)
+    return (resolve_demo(None),)
+
+
+def cmd_loadtime_run(args: argparse.Namespace) -> int:
+    ctx = bench.Context.discover()
+    recovered = guard.recover()
+    if recovered and recovered != "busy":
+        log(f"restored files left modified by an interrupted run: {', '.join(recovered)}")
+    overrides = parse_pairs(args.set, "--set")
+    ctx.comfig.validate(overrides)
+    if args.launch_options is not None:
+        parsed_opts = steam.parse_launch_options(args.launch_options)
+        if parsed_opts.wrapper:
+            log(f"note: launch wrapper '{' '.join(parsed_opts.wrapper)}' in --launch-options is not used")
+        launch_args, launch_env = parsed_opts.args, parsed_opts.env
+    else:
+        launch_args, launch_env = None, None
+    mods = tuple(Path(p).expanduser().resolve() for p in (args.mod or []))
+    spec = loadtime.LoadSpec(
+        demos=_resolve_load_demos(args.demo, bool(args.startup_only)),
+        reloads=args.reloads,
+        startup_only=bool(args.startup_only),
+        keep_preloader=bool(args.keep_preloader),
+        profile=bool(args.profile),
+        overrides=overrides,
+        cvars=parse_pairs(args.cvar, "--cvar"),
+        mods=mods,
+        mute=bool(args.mute),
+        launch_args=launch_args,
+        launch_env=launch_env,
+        extra_args=tuple(shlex.split(args.extra_args or "")),
+        extra_env=parse_pairs(args.env, "--env"),
+        menu_wait_frames=args.menu_wait,
+    )
+    out_dir = new_out_dir("loadtime", args.out)
+    result = loadtime.run_load_benchmark(ctx, spec, out_dir, launches=args.launches, progress=_loadtime_progress)
+    payload = loadtime.metric_object(result, ctx)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "result.json").write_text(json.dumps(payload, indent=1), encoding="utf-8")
+    failed = [lr for lr in result.launches if not lr.ok]
+    for lr in failed:
+        log(f"launch failed: {lr.error}")
+    for lr in result.launches:
+        for warning in lr.warnings:
+            log(f"warning: {warning}")
+    if not result.good:
+        return 1
+    if args.json:
+        print(json.dumps(payload))
+    else:
+        print(loadtime.format_run_table(result))
+        if spec.profile:
+            first_tl = next((lr.timelog for lr in result.good if lr.timelog), None)
+            if first_tl:
+                print("\n" + timelog.format_report(timelog.TimelogReport.from_json(first_tl), top_steps=args.top))
+        print(f"\nartifacts: {out_dir}")
+    return 1 if failed else 0
+
+
+def cmd_loadtime_compare(args: argparse.Namespace) -> int:
+    ctx = bench.Context.discover()
+    recovered = guard.recover()
+    if recovered and recovered != "busy":
+        log(f"restored files left modified by an interrupted run: {', '.join(recovered)}")
+    base_set = parse_pairs(args.base_set, "--base-set")
+    cand_set = {**base_set, **parse_pairs(args.set, "--set")}
+    ctx.comfig.validate(base_set)
+    ctx.comfig.validate(cand_set)
+    base_cvars = parse_pairs(args.base_cvar, "--base-cvar")
+    cand_cvars = {**base_cvars, **parse_pairs(args.cvar, "--cvar")}
+    base_mods = tuple(Path(p).expanduser().resolve() for p in (args.base_mod or []))
+    cand_mods = base_mods + tuple(Path(p).expanduser().resolve() for p in (args.mod or []))
+    base_extra = tuple(shlex.split(args.base_extra_args or ""))
+    cand_extra = base_extra + tuple(shlex.split(args.extra_args or ""))
+    base_env = parse_pairs(args.base_env, "--base-env")
+    cand_env = {**base_env, **parse_pairs(args.env, "--env")}
+
+    if args.base_launch_options is not None:
+        b_opts = steam.parse_launch_options(args.base_launch_options)
+        base_launch_args, base_launch_env = b_opts.args, b_opts.env
+        c_opts = steam.parse_launch_options(args.launch_options) if args.launch_options is not None else b_opts
+        cand_launch_args, cand_launch_env = c_opts.args, c_opts.env
+    elif args.launch_options is not None:
+        opts = steam.parse_launch_options(args.launch_options)
+        base_launch_args = cand_launch_args = opts.args
+        base_launch_env = cand_launch_env = opts.env
+    else:
+        base_launch_args = cand_launch_args = None
+        base_launch_env = cand_launch_env = None
+
+    demos = _resolve_load_demos(args.demo, bool(args.startup_only))
+    base_spec = loadtime.LoadSpec(
+        demos=demos, reloads=args.reloads, startup_only=bool(args.startup_only),
+        keep_preloader=bool(args.keep_preloader), profile=bool(args.profile),
+        overrides=base_set, cvars=base_cvars, mods=base_mods, mute=bool(args.mute),
+        launch_args=base_launch_args, launch_env=base_launch_env,
+        extra_args=base_extra, extra_env=base_env, menu_wait_frames=args.menu_wait,
+    )
+    cand_spec = loadtime.LoadSpec(
+        demos=demos, reloads=args.reloads, startup_only=bool(args.startup_only),
+        keep_preloader=bool(args.keep_preloader), profile=bool(args.profile),
+        overrides=cand_set, cvars=cand_cvars, mods=cand_mods, mute=bool(args.mute),
+        launch_args=cand_launch_args, launch_env=cand_launch_env,
+        extra_args=cand_extra, extra_env=cand_env, menu_wait_frames=args.menu_wait,
+    )
+    out_dir = new_out_dir("loadtime-compare", args.out)
+    payload = loadtime.compare_loadtimes(
+        ctx, base_spec, cand_spec, out_dir, pairs=args.pairs, seed=args.seed, progress=_loadtime_progress,
+    )
+    summary_text = loadtime.format_compare_table(payload)
+    (out_dir / "compare.md").write_text(summary_text + "\n", encoding="utf-8")
+    if args.json:
+        print(json.dumps(payload))
+    else:
+        print(summary_text)
+        print(f"\nartifacts: {out_dir}")
+    return 0
+
+
+def cmd_loadtime_inspect(args: argparse.Namespace) -> int:
+    rep = timelog.load_path(Path(args.path))
+    if args.json:
+        print(json.dumps(rep.to_json(), indent=1))
+    else:
+        print(timelog.format_report(rep, top_steps=args.top))
+    return 0
+
+
+def cmd_loadtime_diff(args: argparse.Namespace) -> int:
+    base_rep = timelog.load_path(Path(args.base))
+    cand_rep = timelog.load_path(Path(args.cand))
+    print(timelog.format_diff(base_rep, cand_rep))
+    return 0
 
 
 # ---------------------------------------------------------------- entry point
@@ -850,6 +1017,71 @@ def build_parser() -> argparse.ArgumentParser:
     apply_parser = commands.add_parser("apply", help="install a run's recommended modules.cfg, keeping a backup")
     apply_parser.add_argument("directory", nargs="?")
     apply_parser.set_defaults(func=cmd_apply)
+
+    lt = commands.add_parser("loadtime", help="benchmark and profile startup and demo loading times")
+    lt_sub = lt.add_subparsers(dest="loadtime_command", required=True)
+
+    lt_run = lt_sub.add_parser("run", help="measure startup and cold/warm/cross-map demo load times")
+    lt_run.add_argument("--demo", action="append", metavar="PATH",
+                        help=f"demo file (repeatable for cross-map loads; default: demos/{DEFAULT_DEMO_NAME})")
+    lt_run.add_argument("--reloads", type=int, default=1,
+                        help="warm same-map reloads after the first demo (default 1; 0 skips)")
+    lt_run.add_argument("--startup-only", action="store_true",
+                        help="measure startup to interactive main menu only (no demo loads)")
+    lt_run.add_argument("--keep-preloader", action="store_true",
+                        help="keep +exec w/config.cfg (measure real daily startup with casual-pre-loader)")
+    lt_run.add_argument("--profile", action="store_true",
+                        help="pass -profile and parse timestamped.log into phase timings")
+    lt_run.add_argument("--launches", type=int, default=1, help="separate game launches (default 1)")
+    lt_run.add_argument("--menu-wait", type=int, help="frames to wait after exec before MENU marker")
+    lt_run.add_argument("--set", action="append", metavar="MODULE=LEVEL", help="mastercomfig module level; repeatable")
+    lt_run.add_argument("--cvar", action="append", metavar="NAME=VALUE", help="console variable; repeatable")
+    lt_run.add_argument("--mod", action="append", metavar="PATH", help="mod directory or .vpk file; repeatable")
+    lt_run.add_argument("--mute", action="store_true", help="silence the game via dummy audio device")
+    lt_run.add_argument("--launch-options", help="replace Steam launch options for this run")
+    lt_run.add_argument("--extra-args", help="extra game arguments (use --extra-args=-flag for leading dash)")
+    lt_run.add_argument("--env", action="append", metavar="NAME=VALUE", help="environment variable; repeatable")
+    lt_run.add_argument("--top", type=int, default=10, help="top single-step startup gaps to print with --profile")
+    lt_run.add_argument("--json", action="store_true", help="print schedbench-compatible JSON on stdout")
+    lt_run.add_argument("--out", help="directory for artifacts (default: results/loadtime-<time>)")
+    lt_run.set_defaults(func=cmd_loadtime_run)
+
+    lt_cmp = lt_sub.add_parser("compare", help="paired randomized A/B test of startup and demo load times")
+    lt_cmp.add_argument("--demo", action="append", metavar="PATH", help="demo file (repeatable)")
+    lt_cmp.add_argument("--reloads", type=int, default=1, help="warm same-map reloads after first demo (default 1)")
+    lt_cmp.add_argument("--startup-only", action="store_true", help="compare startup to menu only")
+    lt_cmp.add_argument("--keep-preloader", action="store_true", help="keep +exec w/config.cfg on both sides")
+    lt_cmp.add_argument("--profile", action="store_true", help="pass -profile and diff timestamped.log phases")
+    lt_cmp.add_argument("--pairs", type=int, default=2, help="randomized A/B launch pairs (default 2)")
+    lt_cmp.add_argument("--seed", type=int, default=1, help="RNG seed for pair ordering (default 1)")
+    lt_cmp.add_argument("--menu-wait", type=int, help="frames to wait after exec before MENU marker")
+    lt_cmp.add_argument("--mute", action="store_true", help="silence the game via dummy audio device")
+    lt_cmp.add_argument("--base-launch-options", help="baseline Steam launch options replacement")
+    lt_cmp.add_argument("--launch-options", help="Steam launch options replacement (candidate if --base-launch-options set)")
+    lt_cmp.add_argument("--base-set", action="append", metavar="MODULE=LEVEL", help="baseline module level; repeatable")
+    lt_cmp.add_argument("--base-cvar", action="append", metavar="NAME=VALUE", help="baseline cvar; repeatable")
+    lt_cmp.add_argument("--base-mod", action="append", metavar="PATH", help="baseline mod dir/.vpk; repeatable")
+    lt_cmp.add_argument("--base-extra-args", help="baseline extra args")
+    lt_cmp.add_argument("--base-env", action="append", metavar="NAME=VALUE", help="baseline env var; repeatable")
+    lt_cmp.add_argument("--set", action="append", metavar="MODULE=LEVEL", help="candidate module level; repeatable")
+    lt_cmp.add_argument("--cvar", action="append", metavar="NAME=VALUE", help="candidate cvar; repeatable")
+    lt_cmp.add_argument("--mod", action="append", metavar="PATH", help="candidate mod dir/.vpk; repeatable")
+    lt_cmp.add_argument("--extra-args", help="candidate extra args (appended to baseline)")
+    lt_cmp.add_argument("--env", action="append", metavar="NAME=VALUE", help="candidate env var; repeatable")
+    lt_cmp.add_argument("--json", action="store_true", help="print comparison JSON on stdout")
+    lt_cmp.add_argument("--out", help="directory for artifacts (default: results/loadtime-compare-<time>)")
+    lt_cmp.set_defaults(func=cmd_loadtime_compare)
+
+    lt_insp = lt_sub.add_parser("inspect", help="parse and summarize a saved timestamped.log or loadtime run")
+    lt_insp.add_argument("path", help="timestamped.log, timelog.json, or loadtime run directory")
+    lt_insp.add_argument("--top", type=int, default=10, help="top single-step startup gaps to show (default 10)")
+    lt_insp.add_argument("--json", action="store_true", help="print parsed report JSON on stdout")
+    lt_insp.set_defaults(func=cmd_loadtime_inspect)
+
+    lt_diff = lt_sub.add_parser("diff", help="diff two saved timestamped.log captures phase by phase")
+    lt_diff.add_argument("base", help="baseline timestamped.log, timelog.json, or run dir")
+    lt_diff.add_argument("cand", help="candidate timestamped.log, timelog.json, or run dir")
+    lt_diff.set_defaults(func=cmd_loadtime_diff)
 
     commands.add_parser("restore", help="put back files an interrupted run left modified").set_defaults(func=cmd_restore)
     return parser

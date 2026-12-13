@@ -203,6 +203,33 @@ class MastercomfigTest(unittest.TestCase):
         echoed = mastercomfig.parse_level_echo("preset=low lod=high noise shadows=ultra jigglesbones=on x=y".split(), comfig)
         self.assertEqual(echoed, {"preset": "low", "lod": "high", "shadows": "ultra", "jigglebones": "on"})
 
+    def test_directory_hosted_mastercomfig_and_vpk_setup_hook(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tf = Path(tmp)
+            hud = tf / "custom" / "technohud"
+            (hud / "cfg" / "comfig").mkdir(parents=True)
+            (hud / "cfg" / "presets").mkdir(parents=True)
+            (hud / "cfg" / "app").mkdir(parents=True)
+            (hud / "cfg" / "comfig" / "comfig.cfg").write_text(
+                'alias lod=low "alias lod lod_low"\nalias lod=high "alias lod lod_high"\nalias lod lod_high\n',
+                encoding="utf-8",
+            )
+            (hud / "cfg" / "comfig" / "echo.cfg").write_text("mastercomfig version: 9.100.1 |\n", encoding="utf-8")
+            (hud / "cfg" / "presets" / "low.cfg").write_text("lod=low\n", encoding="utf-8")
+            (hud / "cfg" / "app" / "setup_hook.cfg").write_text("preset=low\n", encoding="utf-8")
+            found = mastercomfig.find_vpk(tf)
+            self.assertEqual(found, hud)
+            comfig = mastercomfig.load(found)
+            self.assertEqual(comfig.version, "9.100.1")
+            self.assertEqual(comfig.presets["low"], {"lod": "low"})
+            self.assertEqual(mastercomfig.read_user_config(tf).preset, "low")
+
+            # Also verify VPK-packed setup_hook.cfg is read when loose hook is absent.
+            tf2 = Path(tmp) / "tf2"
+            (tf2 / "custom").mkdir(parents=True)
+            (tf2 / "custom" / "hook.vpk").write_bytes(build_vpk({"cfg/app/setup_hook.cfg": b"preset=medium-low\n"}))
+            self.assertEqual(mastercomfig.read_user_config(tf2).preset, "medium-low")
+
 
 class SpaceTest(unittest.TestCase):
     META = {"forced": {"fpscap": "unlimited", "vsync": "off"},

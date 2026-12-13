@@ -35,6 +35,7 @@ RUN_CFG = "tf2bench_run"
 DEFAULT_START_TICK = 200
 PRE_TICKS = 100                  # frame logging starts this many ticks before the window
 TAIL_TICKS = 100                 # the pass ends this many ticks after the window
+SEEK_LEAD_TICKS = 300            # fast-skip to this many ticks before start when slicing mid-match windows
 MIN_WINDOW_TICKS = 400
 REALTIME_TOLERANCE = 0.002       # window wall time may differ from tick time by this fraction
 LOAD_SECONDS = 45.0              # generous allowance for one map load
@@ -314,16 +315,21 @@ def build_overlay(ctx: Context, spec: BenchSpec, overlay: Path, header: demo_fil
         (cfg_dir / f"tf2bench_seg{number}.cfg").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     last = end + TAIL_TICKS
+    seek_target = (start - SEEK_LEAD_TICKS) if start > SEEK_LEAD_TICKS + 100 else None
     # SourceTV demos have no local player, so no class config runs mastercomfig's overrides for us.
     settle = [] if header.is_pov else [demo_files.Action(10, "run_game_overrides")]
     pass_index = 0
     for number, segment in enumerate(spec.segments, 1):
         if spec.warmup_scale > 0:
             _stage_demo(spec.demo, overlay / f"tf2bench_w{number}.dem")
-            (overlay / f"tf2bench_w{number}.vdm").write_text(demo_files.render_actions(settle + [
-                demo_files.Action(30, f"demo_timescale {spec.warmup_scale:g}"),
-                demo_files.Action(last, f"demo_timescale 1; disconnect; playdemo tf2bench_p{pass_index + 1}"),
-            ]), encoding="utf-8")
+            warmup_actions = list(settle)
+            if seek_target is not None:
+                warmup_actions.append(demo_files.Action(20, f"demo_gototick {seek_target} 0 0"))
+                warmup_actions.append(demo_files.Action(seek_target + 10, f"demo_timescale {spec.warmup_scale:g}"))
+            else:
+                warmup_actions.append(demo_files.Action(30, f"demo_timescale {spec.warmup_scale:g}"))
+            warmup_actions.append(demo_files.Action(last, f"demo_timescale 1; disconnect; playdemo tf2bench_p{pass_index + 1}"))
+            (overlay / f"tf2bench_w{number}.vdm").write_text(demo_files.render_actions(warmup_actions), encoding="utf-8")
         for repeat in range(1, segment.passes + 1):
             pass_index += 1
             if repeat < segment.passes:
@@ -335,8 +341,10 @@ def build_overlay(ctx: Context, spec: BenchSpec, overlay: Path, header: demo_fil
             _stage_demo(spec.demo, overlay / f"tf2bench_p{pass_index}.dem")
             pass_actions = [
                 demo_files.Action(5, "demo_timescale 1"),
-                demo_files.Action(start - PRE_TICKS, f"echo {markers.token('PRE', pass_index)}"),
             ]
+            if seek_target is not None:
+                pass_actions.append(demo_files.Action(20, f"demo_gototick {seek_target} 0 0"))
+            pass_actions.append(demo_files.Action(start - PRE_TICKS, f"echo {markers.token('PRE', pass_index)}"))
             if spec.vprof:
                 # Separate ticks are mandatory: vprof_* are DEFERRED_CON_COMMAND sharing one slot per frame.
                 pass_actions.append(demo_files.Action(start - 40, "vprof_on"))
