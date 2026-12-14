@@ -1,9 +1,8 @@
-"""What the installed mastercomfig offers and what the user has selected.
+"""Optional mastercomfig discovery, module validation, and per-launch override rendering.
 
 Nothing here is tied to a mastercomfig release: modules, levels and presets are read from the
-VPK that is actually installed. mastercomfig defines each level as ``alias module_level "..."``
-and each selector as ``alias module=level "alias module module_level"``; ``run_modules`` then
-calls every module alias. A user's ``cfg/overrides/modules.cfg`` is a list of selectors.
+VPK or custom folder that is actually installed. When mastercomfig is absent, ``discover()``
+returns ``None`` and benchmarks run against vanilla TF2 directly.
 """
 
 from __future__ import annotations
@@ -19,8 +18,6 @@ _COMFIG = "cfg/comfig/comfig.cfg"
 _SELECTOR = re.compile(r'^alias ([a-z0-9_]+)=([A-Za-z0-9_.\-]+)\s*"', re.MULTILINE)
 _DEFAULT = re.compile(r"^alias ([a-z0-9_]+) ([a-z0-9_.\-]+)\s*$", re.MULTILINE)
 _LEVEL_ECHO = re.compile(r"alias ([a-z0-9_]+)_level echo ([a-z0-9_]+)=")
-_ALIAS_DEF = re.compile(r'^alias ([a-z0-9_]+)\s*"([^"]*)"', re.MULTILINE)
-_OVERRIDE_CALL = re.compile(r"(?<![a-z0-9_])([a-z0-9_]+)=([A-Za-z0-9_.\-]+)")
 _VERSION = re.compile(r"mastercomfig version: ([^\s|\"]+)")
 _ASSIGNMENT = re.compile(r"^\s*([a-z0-9_]+)=([A-Za-z0-9_.\-]+)\s*(?://.*)?$")
 
@@ -33,8 +30,6 @@ class Mastercomfig:
     defaults: dict[str, str]                      # module -> level applied when nothing selects one
     presets: dict[str, dict[str, str]] = field(default_factory=dict)
     echo_aliases: dict[str, str] = field(default_factory=dict)   # echoed name -> module name (e.g. upstream typos)
-    # (blocker_module, blocker_level, target_module, blocked_level) where mastercomfig overrides target_module
-    constraints: tuple[tuple[str, str, str, str], ...] = ()
 
     def validate(self, selection: dict[str, str]) -> None:
         for module, level in selection.items():
@@ -45,11 +40,11 @@ class Mastercomfig:
                     f"Module {module!r} has no level {level!r}; choose one of {', '.join(self.modules[module])}")
 
 
-def find_vpk(tf_dir: Path) -> Path:
-    """Locate the VPK or loose custom folder that carries mastercomfig's core config in ``tf/custom``."""
+def find_optional(tf_dir: Path) -> Path | None:
+    """Locate the VPK or loose custom folder carrying mastercomfig in ``tf/custom``, or None."""
     custom = tf_dir / "custom"
     if not custom.is_dir():
-        raise ConfigError(f"No mastercomfig found in {custom}. Install mastercomfig first (https://comfig.app).")
+        return None
     candidates = sorted(custom.glob("*.vpk"))
     candidates.sort(key=lambda p: (p.name != "mastercomfig-base.vpk", p.name))
     for path in candidates:
@@ -61,7 +56,21 @@ def find_vpk(tf_dir: Path) -> Path:
     for path in sorted(p for p in custom.iterdir() if p.is_dir()):
         if (path / _COMFIG).is_file():
             return path
-    raise ConfigError(f"No mastercomfig found in {custom}. Install mastercomfig first (https://comfig.app).")
+    return None
+
+
+def find_vpk(tf_dir: Path) -> Path:
+    """Locate mastercomfig in ``tf/custom``; raises ConfigError if not installed."""
+    found = find_optional(tf_dir)
+    if found is None:
+        raise ConfigError(f"No mastercomfig found in {tf_dir / 'custom'}. Install mastercomfig first (https://comfig.app).")
+    return found
+
+
+def discover(tf_dir: Path) -> Mastercomfig | None:
+    """Load the installed mastercomfig from ``tf/custom``, or return None if absent."""
+    found = find_optional(tf_dir)
+    return load(found) if found is not None else None
 
 
 def parse_assignments(text: str) -> dict[str, str]:
@@ -72,41 +81,6 @@ def parse_assignments(text: str) -> dict[str, str]:
         if match:
             result[match.group(1)] = match.group(2)
     return result
-
-
-def _extract_constraints(text: str, modules: dict[str, list[str]]) -> tuple[tuple[str, str, str, str], ...]:
-    """Find cross-module overrides in comfig.cfg (e.g. sprays=keep forcing decals=off -> decals=medium)."""
-    aliases = dict(_ALIAS_DEF.findall(text))
-    # 1. Helper aliases like decals_sprays_support_aliases that invoke ``target_module=other_level``.
-    override_helpers: dict[str, str] = {}
-    for alias_name, body in aliases.items():
-        if any(alias_name.startswith(f"{m}_") and alias_name[len(m) + 1:] in lvs for m, lvs in modules.items()):
-            continue
-        for target, _lv in _OVERRIDE_CALL.findall(body):
-            if target in modules:
-                override_helpers[alias_name] = target
-                break
-    # 2. Module levels that arm a hook alias pointing at one of those override helpers.
-    armed_hooks: dict[str, list[tuple[str, str]]] = {}
-    for mod, levels in modules.items():
-        for lv in levels:
-            body = aliases.get(f"{mod}_{lv}", "")
-            for helper, target in override_helpers.items():
-                if target != mod or helper not in body:
-                    continue
-                for hook in re.findall(rf"alias ([a-z0-9_]+) {re.escape(helper)}(?=[;\s\"]|$)", body):
-                    armed_hooks.setdefault(hook, []).append((mod, lv))
-    # 3. Other module levels that invoke the hook alias, making the armed level unselectable.
-    found: list[tuple[str, str, str, str]] = []
-    for mod, levels in modules.items():
-        for lv in levels:
-            tokens = {part.strip().split()[0] for part in aliases.get(f"{mod}_{lv}", "").split(";") if part.strip()}
-            for hook, blocked_list in armed_hooks.items():
-                if hook in tokens:
-                    for target_mod, blocked_lv in blocked_list:
-                        if target_mod != mod:
-                            found.append((mod, lv, target_mod, blocked_lv))
-    return tuple(dict.fromkeys(found))
 
 
 def load(vpk_path: Path) -> Mastercomfig:
@@ -144,7 +118,6 @@ def load(vpk_path: Path) -> Mastercomfig:
             defaults[module] = target[len(module) + 1:]
     echo_aliases = {echoed: module for module, echoed in _LEVEL_ECHO.findall(text)
                     if module in modules and echoed != module}
-    constraints = _extract_constraints(text, modules)
     version = "unknown"
     match = _VERSION.search(echo_text)
     if match:
@@ -154,7 +127,7 @@ def load(vpk_path: Path) -> Mastercomfig:
         for preset_name, preset_text in preset_files.items()
     }
     return Mastercomfig(vpk_path, version, {m: tuple(lv) for m, lv in modules.items()}, defaults, presets,
-                        echo_aliases, constraints)
+                        echo_aliases)
 
 
 @dataclass(frozen=True)

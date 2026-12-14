@@ -1,121 +1,96 @@
 # tf2bench
 
-Automated, repeatable FPS benchmarks of Team Fortress 2, and a search that uses them to find
-the [mastercomfig](https://comfig.app) module settings with the highest visual quality that
-costs no measurable FPS.
+Automated, repeatable benchmarking and profiling for Team Fortress 2:
 
-It plays a demo in **real time** and records every presented frame, so the numbers are what
-you would see in play. It does not use `timedemo` (see [methodology](docs/methodology.md)).
+- **Real-time FPS & frame-time benchmarks (`run`)** — plays demos at normal speed and records every presented frame externally via MangoHud (average FPS, 1% / 0.1% lows, p99 / max frame time, and CPU/GPU telemetry), rather than using `timedemo` (see [methodology](docs/methodology.md)).
+- **Paired randomized A/B comparisons (`compare`)** — tests mods, HUDs, console variables, launch options, mastercomfig modules, or custom `client.so` builds in randomized adjacent launch pairs with 95% Student-t confidence intervals.
+- **CPU & frame-spike profiling (`profile`)** — captures Source `vprof` breakdowns, instrumented `client.so` stage/HUD/particle/model/entity traces (`--client-trace`) correlated to MangoHud frame-time spikes, and Linux `perf` hotspots, plus `--diff` between runs.
+- **Startup & map load-time benchmarks (`loadtime`)** — measures engine startup, cold/warm/cross-map demo loads, paired A/B load-time comparisons, and sub-millisecond `COM_TimestampedLog` (`-profile`) phase breakdowns.
 
-Linux with the native TF2 client (`-vulkan`) is the tested platform, with both native and
-Flatpak Steam (`com.valvesoftware.Steam`). Windows code paths exist but are untested. Python
-3.11+, standard library only. Needs Steam running,
-[MangoHud](https://github.com/flightlessmango/MangoHud) installed (or the Flatpak Vulkan layer
-`org.freedesktop.Platform.VulkanLayer.MangoHud` matching Steam's runtime branch), and
-mastercomfig installed.
+Linux with the native TF2 client (`-vulkan`) is the tested platform, supporting both native and Flatpak Steam (`com.valvesoftware.Steam`). Windows code paths exist as untested stubs. Python 3.11+, standard library only. Needs Steam running and [MangoHud](https://github.com/flightlessmango/MangoHud) installed for FPS benchmarks (or the Flatpak Vulkan layer `org.freedesktop.Platform.VulkanLayer.MangoHud` matching Steam's runtime branch). [mastercomfig](https://comfig.app) is optional: detected automatically when installed (`--set` and `modules`), while vanilla TF2 works out of the box with `--cvar` and `--mod`.
 
 ## Start here
 
-From this checkout:
+From this checkout (or as `tf2bench` after `pip install .`):
 
 ```sh
-python3 -m tf2bench doctor             # what this machine can do, and what is missing
+python3 -m tf2bench doctor             # check Steam, TF2, runtime, MangoHud, and default demo
 python3 -m tf2bench run --mute         # benchmark your current settings (about 4 minutes)
 ```
 
-`run` starts the game, plays the benchmark demo once quickly as a warm-up and then twice at
-normal speed, prints average FPS and frame-time lows per pass, and closes the game. The game
-takes over the screen while it runs.
+`run` starts the game, plays the benchmark demo once quickly as a warm-up and then twice at normal speed, prints average FPS and frame-time lows per pass, and closes the game. The game takes over the screen while it runs.
 
-The default demo is shounic's 24-player `sbmrk24.dem`, the one
-[mastercomfig's benchmark guide](https://docs.comfig.app/latest/benchmarks/) uses. Put it in
-`demos/`, or pass any demo with `--demo`.
+The default demo is shounic's 24-player `sbmrk24.dem`, used by [mastercomfig's benchmark guide](https://docs.comfig.app/latest/benchmarks/). Put it in `demos/`, or pass any demo with `--demo` (or `TF2BENCH_DEMO`).
+
+## Common workflows
+
+### FPS & frame-time benchmarks
 
 ```sh
-python3 -m tf2bench run --set shadows=ultra --set lod=low     # try module levels
-python3 -m tf2bench run --cvar mat_queue_mode=2               # or a console variable
-python3 -m tf2bench run --mod /path/to/mod --vprof            # test a mod overlay + CPU VPROF
-python3 -m tf2bench profile --mod /path/to/mod --mute         # top main-thread CPU scopes
-python3 -m tf2bench profile --diff base.txt cand.txt          # diff two VPROF captures
-python3 -m tf2bench compare --pairs 3 --mod /path/to/mod      # paired randomized A/B test
-python3 -m tf2bench run --launches 3 --passes 2               # repeat for a spread
-python3 -m tf2bench modules                                   # modules, levels, your values
+python3 -m tf2bench run --mute --launches 3 --passes 2               # repeat for launch-to-launch spread
+python3 -m tf2bench run --mute --cvar mat_queue_mode=2               # test console variables
+python3 -m tf2bench run --mute --mod /path/to/mod                    # test a mod directory or .vpk
+python3 -m tf2bench run --mute --set shadows=ultra --set lod=low     # test mastercomfig modules (if installed)
+python3 -m tf2bench run --mute --start-tick 2000 --end-tick 4000     # fast-seek to a mid-demo fight window
+python3 -m tf2bench demo info demos/sbmrk24.dem                      # inspect map, length, default window
+python3 -m tf2bench modules                                          # list installed mastercomfig modules
 ```
 
-## Startup and demo load times
+### Paired A/B comparisons
+
+```sh
+python3 -m tf2bench compare --pairs 3 --mute --mod /path/to/mod
+python3 -m tf2bench compare --pairs 3 --mute --base-cvar r_occlusion=1 --cvar r_occlusion=0
+python3 -m tf2bench compare --pairs 3 --mute --base-launch-options "-vulkan -novid" \
+    --launch-options "-vulkan -novid -particles 1"
+python3 -m tf2bench compare --pairs 2 --mute --vprof --mod /path/to/mod   # also diffs VPROF scopes
+```
+
+Each pair runs baseline and candidate in randomized order as separate game launches, reporting per-pair FPS and paired log-ratio deltas with 95% confidence intervals (saved to `compare.json` and `compare.md`).
+
+### CPU & frame-spike profiling
+
+```sh
+python3 -m tf2bench profile --mute                                   # Source VPROF CPU breakdown
+python3 -m tf2bench profile --mute --mod /path/to/mod                # profile a mod overlay
+python3 -m tf2bench profile --mute --client-trace --no-vprof         # instrumented client.so trace + spike correlation
+python3 -m tf2bench profile --mute --perf --no-vprof                 # Linux perf cycles:u hotspot capture
+python3 -m tf2bench profile --diff results/base results/cand         # diff VPROF and/or client_trace runs
+```
+
+### Startup and demo load times
 
 ```sh
 python3 -m tf2bench loadtime run --demo swift.dem --mute                    # startup + cold + warm reload (~25 s)
 python3 -m tf2bench loadtime run --demo swift.dem --demo suijin.dem --mute  # also measures cross-map load
 python3 -m tf2bench loadtime run --demo swift.dem --mute --profile          # sub-ms COM_TimestampedLog breakdown
-python3 -m tf2bench loadtime run --startup-only --keep-preloader --mute     # real daily startup incl. preloader
+python3 -m tf2bench loadtime run --startup-only --keep-preloader --mute     # daily startup incl. preloader
 python3 -m tf2bench loadtime compare --demo swift.dem --pairs 3 --mute --cvar mod_dynamicunloadtex=0
 python3 -m tf2bench loadtime inspect results/loadtime-...                   # summarize a saved timestamped.log
 python3 -m tf2bench loadtime diff results/base results/cand                 # phase-by-phase timelog diff
 ```
 
-`loadtime` does not require MangoHud and stops each demo at tick 20 (~0.3 s). With `--profile`,
-`-profile` captures Source's `timestamped.log` into the run directory and restores the game folder
-via the file guard.
+`loadtime` does not require MangoHud and stops each demo at tick 20 (~0.3 s). With `--profile`, `-profile` captures Source's `timestamped.log` into the run directory and restores the game folder via the file guard.
 
-## Find the best settings
-
-```sh
-python3 -m tf2bench plan               # what would be searched, and how long it takes
-python3 -m tf2bench optimize           # the full search; plan for an unattended night
-python3 -m tf2bench optimize -c screen # a shorter, coarser search
-```
-
-The search measures the noise of your machine first, then tests every module, then tests the
-surviving upgrades together, and finally confirms the result against the fastest
-configuration. It ends with a verdict:
-
-| Verdict | Meaning |
-| --- | --- |
-| `PASS` | The recommended settings are within the tolerance (default 1%) of the fastest configuration found, with statistical confidence. |
-| `BORDERLINE` | They measured close, but noise leaves room for more than the tolerance. |
-| `FASTEST` / `NOTHING_FREE` | The recommendation is the fastest configuration itself. |
-| `UNCONFIRMED` | No combination of upgrades could be confirmed; the fastest configuration is recommended. |
-| `NOT_CERTIFIABLE` | The machine is too noisy for the full search to certify the tolerance. Nothing was searched; the message says what to do. |
-
-A run can be interrupted at any time and continued:
-
-```sh
-python3 -m tf2bench optimize --resume results/optimize-20261113-220000
-python3 -m tf2bench report             # summarize the latest run again
-python3 -m tf2bench apply              # install its modules.cfg (your file is backed up)
-```
-
-Useful options: `--only lod,shadows` or `--groups visual,sound` to narrow the search,
-`--pin ragdolls=off` to fix a module, `--tolerance 0.02` to accept a larger loss.
-
-For steady results close browsers, chat clients and anything else that uses the CPU or GPU,
-and leave the machine alone while it runs.
+For steady results, close browsers, chat clients, and background CPU/GPU workloads, and leave the machine alone while benchmarks run.
 
 ## What it does to your files
 
-- Your `modules.cfg` is never edited. Each launch gets a temporary folder that the game
-  searches first (`-insert_search_path`), holding the settings for that launch.
-- The game rewrites `tf/cfg/config.cfg` and `tf/videoconfig_linux.cfg` while it runs. tf2bench
-  copies both aside beforehand and puts them back afterwards, including after Ctrl-C. If a
-  run is killed outright, the next tf2bench command repairs them, or run
-  `python3 -m tf2bench restore`.
-- Benchmark launches use `-insecure` (VAC off; only demos are played) on top of your own
-  Steam launch options.
-- Only `tf2bench apply` changes your settings, and it keeps a dated backup next to the file.
+- Your configs (`modules.cfg`, `autoexec.cfg`, `tf/custom/*`) are never edited. Each launch gets a throwaway search-path overlay (`-insert_search_path`) carrying that launch's settings and staged `--mod` directories/VPKs.
+- VGUI HUD `.res` files from `--mod` are mirrored into a temporary `tf/custom/!00_tf2bench_*` directory and removed after the launch.
+- When `--game-dir` points to an alternate `-game` directory (such as an instrumented `client.so` build), your live `tf/` user and video configs are mirrored into it inside the file guard and restored on exit.
+- The game rewrites `tf/cfg/config.cfg` and video configs while running (and `timestamped.log` with `loadtime --profile`). tf2bench snapshots them beforehand and restores them afterwards, including on `Ctrl-C` / `SIGTERM`. After a hard kill (`SIGKILL`), the next invocation repairs them automatically, or run `python3 -m tf2bench restore`.
+- Benchmark launches add `-insecure` (VAC off; only demos are played) on top of your Steam launch options and neutralize map-preloading launch args (such as casual-pre-loader's `+exec w/config.cfg`) so they cannot race `playdemo` (unless `--keep-preloader` is passed to `loadtime`).
 
 ## Use it from other tools
 
-`tf2bench run --json` prints one JSON object on stdout and nothing else, in the metric
-protocol that [schedbench](https://github.com/Naxeron/schedbench) reads. See
-[docs/integration.md](docs/integration.md) for the format, a schedbench workload and the
-Python API.
+`tf2bench run --json` and `tf2bench loadtime run --json` print one JSON object on stdout in the metric protocol that [schedbench](https://github.com/Naxeron/schedbench) reads. See [docs/integration.md](docs/integration.md) for the JSON contracts, a schedbench workload example, and the Python API.
 
 ## Documentation
 
-- [docs/methodology.md](docs/methodology.md): how a launch is measured and how the search decides
-- [docs/configuration.md](docs/configuration.md): commands, profiles and options
-- [docs/integration.md](docs/integration.md): JSON output, schedbench, Python API
+- [docs/configuration.md](docs/configuration.md): commands, flags, artifacts, and environment variables
+- [docs/methodology.md](docs/methodology.md): measurement pipeline, A/B statistics, profiling modes, and limits
+- [docs/integration.md](docs/integration.md): JSON contracts, schedbench integration, and Python API
 
 ## Development
 
@@ -123,5 +98,4 @@ Python API.
 python3 -m unittest discover -s tests -v
 ```
 
-The optimizer is tested against a simulated game in `tests/sim_benchmark.py`; nothing in the
-test suite starts Team Fortress 2.
+Everything in the test suite runs offline using fixtures and mocks; no test starts Team Fortress 2.

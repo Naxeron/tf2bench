@@ -27,6 +27,14 @@ medicgun_beam_blue,8,0.2000,8,0.0400,0.2400,60.000,80.00,203
 rockettrail,4,0.0200,4,0.0200,0.0400,10.000,15.00,202
 """
 
+SAMPLE_MODELS_CSV = """model,bones_calls,bones_rebuilds,bones_ms,bones_avg_frame_us,bones_peak_us,bones_peak_tick,bone_mask_hex,draw_calls,draw_ms,draw_avg_frame_us,draw_peak_us,draw_peak_tick,total_avg_frame_us
+models/player/scout.mdl,4,4,0.4000,100.00,150.00,203,0x0007ff00,4,0.2000,50.00,70.00,203,150.00
+"""
+
+SAMPLE_ENTITIES_CSV = """classname,think_calls,think_ms,think_avg_frame_us,think_peak_us,sim_calls,sim_ms,sim_avg_frame_us,sim_peak_us,dc_calls,dc_ms,dc_avg_frame_us,dc_peak_us,total_ms,avg_frame_us,peak_us,peak_tick
+C_TFPlayer,4,0.2000,50.00,80.00,4,0.1200,30.00,40.00,2,0.0800,20.00,30.00,0.4000,100.00,120.00,203
+"""
+
 SAMPLE_CLIENT_TIMELOG = """  0.5000 /  0.5000:  LoadAppSystems: done
   1.0000 /  0.5000:  Steam3Client().Activate()
   2.0000 /  1.0000:  COM_InitFilesystem( tf )
@@ -99,14 +107,23 @@ class ClientTraceParsingTest(unittest.TestCase):
             self.assertIn("medicgun_beam_blue", text)
             self.assertIn("203", text)
 
-            # Verify .csv.gz loading and diff formatting.
+            # Verify .csv.gz loading and diff formatting (including models & entities).
+            models = root / "client_trace_p1.models.csv"
+            ents = root / "client_trace_p1.entities.csv"
+            models.write_text(SAMPLE_MODELS_CSV, encoding="utf-8")
+            ents.write_text(SAMPLE_ENTITIES_CSV, encoding="utf-8")
+            rep_full = client_trace.build_report(frames, hud, parts, models_path=models, entities_path=ents)
             gz = root / "client_trace_p2.csv.gz"
             with gzip.open(gz, "wt", encoding="utf-8") as handle:
                 handle.write(SAMPLE_FRAMES_CSV.replace("3200.00", "1200.00"))
-            cand = client_trace.build_report(gz, hud, parts)
-            diff_text = client_trace.format_diff(rep, cand, top=5)
+            models2 = root / "client_trace_p2.models.csv"
+            models2.write_text(SAMPLE_MODELS_CSV.replace(",150.00\n", ",80.00\n"), encoding="utf-8")
+            cand = client_trace.build_report(gz, hud, parts, models_path=models2, entities_path=ents)
+            diff_text = client_trace.format_diff(rep_full, cand, top=5)
             self.assertIn("View_Render", diff_text)
-            self.assertIn("-", diff_text)
+            self.assertIn("models/player/scout.mdl", diff_text)
+            self.assertIn("C_TFPlayer", diff_text)
+            self.assertIn("-70.00", diff_text)
 
 
 class ClientTimelogTest(unittest.TestCase):

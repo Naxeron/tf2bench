@@ -121,6 +121,22 @@ class VprofTest(unittest.TestCase):
         self.assertIn("ParticleMgr()->Simulate", text)
         self.assertIn("-0.160", text)
 
+    def test_from_json_and_load_path(self):
+        rep = vprof.parse_console(SAMPLE_VPROF_CONSOLE)[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            js = root / "vprof_p1.json"
+            js.write_text(json.dumps(rep.to_json()), encoding="utf-8")
+            loaded_dir = vprof.load_path(root)
+            loaded_js = vprof.load_path(js)
+            self.assertEqual(loaded_dir.frames, rep.frames)
+            self.assertEqual(loaded_js.by_name()["CEngine::Frame"].avg_frame_ms, rep.by_name()["CEngine::Frame"].avg_frame_ms)
+            raw = root / "console.log"
+            raw.write_text(SAMPLE_VPROF_CONSOLE, encoding="utf-8")
+            self.assertEqual(vprof.load_path(raw).frames, rep.frames)
+            with self.assertRaises(ConfigError):
+                vprof.load_path(root / "does_not_exist")
+
 
 class ModStagingAndVprofOverlayTest(unittest.TestCase):
     def setUp(self):

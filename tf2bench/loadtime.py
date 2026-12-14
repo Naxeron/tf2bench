@@ -17,14 +17,12 @@ Console landmarks:
 
 from __future__ import annotations
 
-import datetime
 import json
 import math
 import os
 import random
 import re
 import shutil
-import tempfile
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -33,7 +31,6 @@ from typing import Callable
 from . import bench, demo as demo_files, guard, launch, mastercomfig, stats, steam, timelog
 from .capture import markers
 from .errors import ConfigError, Tf2benchError
-from .optimize import mathx
 
 LOAD_CFG = "tf2bench_load"
 LOAD_TIMEOUT_PER_DEMO = 60.0
@@ -232,10 +229,14 @@ def build_load_overlay(ctx: bench.Context, spec: LoadSpec, overlay: Path,
                        items: list[LoadPlanItem]) -> None:
     """Write the throwaway search-path overlay for one load-time launch."""
     cfg_dir = overlay / "cfg"
-    (cfg_dir / "overrides").mkdir(parents=True)
-    (cfg_dir / "overrides" / "modules.cfg").write_text(
-        mastercomfig.render_modules_cfg(ctx.user.modules_text, spec.overrides), encoding="utf-8",
-    )
+    has_comfig = ctx.comfig is not None
+    if has_comfig:
+        (cfg_dir / "overrides").mkdir(parents=True)
+        (cfg_dir / "overrides" / "modules.cfg").write_text(
+            mastercomfig.render_modules_cfg(ctx.user.modules_text, spec.overrides), encoding="utf-8",
+        )
+    else:
+        cfg_dir.mkdir(parents=True, exist_ok=True)
     if not spec.keep_preloader:
         (cfg_dir / "w").mkdir(exist_ok=True)
         (cfg_dir / "w" / "config.cfg").write_text(
@@ -246,12 +247,10 @@ def build_load_overlay(ctx: bench.Context, spec: LoadSpec, overlay: Path,
     if wait_frames is None:
         wait_frames = PRELOADER_MENU_WAIT if spec.keep_preloader else DEFAULT_MENU_WAIT
 
-    lines = [
-        f"echo {markers.token('EXEC')}",
-        "module_levels",
-        f"echo {markers.token('LEVELS', 1)}",
-        *(f"{name} {value}" for name, value in spec.cvars.items()),
-    ]
+    lines = [f"echo {markers.token('EXEC')}"]
+    if has_comfig:
+        lines += ["module_levels", f"echo {markers.token('LEVELS', 1)}"]
+    lines += [f"{name} {value}" for name, value in spec.cvars.items()]
     if spec.mute and steam.IS_WINDOWS:
         lines.append("volume 0")
 
@@ -264,7 +263,7 @@ def build_load_overlay(ctx: bench.Context, spec: LoadSpec, overlay: Path,
     (cfg_dir / f"{LOAD_CFG}.cfg").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     for item in items:
-        bench._stage_demo(item.demo, overlay / f"tf2bench_l{item.index}.dem")
+        bench.stage_demo(item.demo, overlay / f"tf2bench_l{item.index}.dem")
         if item.index < len(items):
             nxt = item.index + 1
             chain = f"echo {markers.token('LOAD', nxt)}; disconnect; playdemo tf2bench_l{nxt}"
@@ -282,22 +281,10 @@ def build_load_overlay(ctx: bench.Context, spec: LoadSpec, overlay: Path,
 def preflight_load(ctx: bench.Context, spec: LoadSpec) -> list[LoadPlanItem]:
     """Validate spec and machine state without requiring MangoHud."""
     items = plan_demo_loads(spec)
-    for mod in spec.mods:
-        resolved = Path(mod).expanduser()
-        if not (resolved.is_dir() or (resolved.is_file() and resolved.suffix.lower() == ".vpk")):
-            raise ConfigError(f"Mod path must be an existing directory or .vpk file: {mod}")
+    bench.validate_mods(spec.mods)
     bench.validate_game_dir(spec.game_dir)
-    ctx.comfig.validate(spec.overrides)
-    if not steam.steam_running(ctx.inst.steam_root):
-        raise ConfigError("Steam is not running. Start Steam and log in, then try again.")
-    if ctx.inst.is_flatpak and not steam.flatpak_launcher_bus(ctx.inst):
-        raise ConfigError(
-            "Flatpak Steam's Steam Runtime launcher service (LaunchAlongsideSteam) is not reachable; "
-            "wait for Steam to finish starting or restart Steam."
-        )
-    launch.kill_stale(ctx.inst)
-    if steam.game_pids(ctx.inst.game_root):
-        raise ConfigError("Team Fortress 2 is already running. Close it before benchmarking.")
+    bench.validate_overrides(ctx.comfig, spec.overrides)
+    bench.preflight_host(ctx)
     return items
 
 
@@ -340,10 +327,6 @@ class LoadLogTracker:
         return fresh
 
 
-def _utc_now() -> str:
-    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
 def run_load_launch(ctx: bench.Context, spec: LoadSpec, session_dir: Path,
                     progress: Progress | None = None) -> LoadLaunchResult:
     """Run one load-time launch and return wall-clock (and optional ``-profile``) results."""
@@ -354,14 +337,7 @@ def run_load_launch(ctx: bench.Context, spec: LoadSpec, session_dir: Path,
     game_dir = bench.validate_game_dir(spec.game_dir)
     session_dir.mkdir(parents=True, exist_ok=True)
     control_name = f"tf2bench-load-{os.getpid()}-{int(time.time() * 1000) % 100000000}"
-    fp_home = ctx.inst.flatpak_home
-    if fp_home is not None:
-        work_dir = fp_home / ".cache" / "tf2bench" / control_name
-    elif game_dir is not None and not steam.IS_WINDOWS:
-        work_dir = Path(tempfile.mkdtemp(prefix="tf2bl-"))
-    else:
-        work_dir = session_dir
-    work_dir.mkdir(parents=True, exist_ok=True)
+    work_dir = bench.prepare_work_dir(ctx.inst, session_dir, control_name, game_dir=game_dir, tmp_prefix="tf2bl-")
     overlay = work_dir / launch.OVERLAY_MARK
     if overlay.exists():
         shutil.rmtree(overlay)
@@ -369,21 +345,16 @@ def run_load_launch(ctx: bench.Context, spec: LoadSpec, session_dir: Path,
     extra_search_paths, temp_custom_dirs = bench.stage_mods(spec.mods, work_dir, ctx.inst.tf_dir, control_name)
 
     try:
-        raw_user_args = spec.launch_args if spec.launch_args is not None else ctx.launch_options.args
-        if spec.keep_preloader:
-            user_args, stripped_preload = list(raw_user_args), []
-        else:
-            user_args, stripped_preload = launch.strip_conflicting_user_args(raw_user_args, ctx.inst.tf_dir)
-        user_env = (spec.launch_env if spec.launch_env is not None
-                    else ({} if spec.launch_args is not None else ctx.launch_options.env))
-        silence = {"SDL_AUDIODRIVER": "dummy"} if spec.mute and not steam.IS_WINDOWS else {}
+        user_args, stripped_preload, base_env = bench.resolve_user_launch(
+            ctx, spec.launch_args, spec.launch_env, strip_preloader=not spec.keep_preloader, mute=spec.mute,
+        )
         extra_args = list(spec.extra_args)
         if spec.profile and "-profile" not in extra_args and "-profile" not in user_args:
             extra_args.append("-profile")
         plan = launch.plan_launch(
             ctx.inst, overlay=overlay, session_dir=work_dir, user_args=user_args,
             console_log=bench.CONSOLE_LOG, exec_cfg=LOAD_CFG, extra_args=extra_args,
-            extra_env={**user_env, **silence, **spec.extra_env},
+            extra_env={**base_env, **spec.extra_env},
             extra_search_paths=extra_search_paths, game_dir=game_dir,
         )
     except BaseException:
@@ -397,13 +368,9 @@ def run_load_launch(ctx: bench.Context, spec: LoadSpec, session_dir: Path,
     console_path = console_root / bench.CONSOLE_LOG
     console_path.unlink(missing_ok=True)
     timelog_path = ctx.inst.game_root / "timestamped.log"
-    guarded = guard.guarded_files(ctx.inst.tf_dir)
-    if game_dir is not None and game_dir.resolve() != ctx.inst.tf_dir.resolve():
-        guarded.extend(guard.guarded_files(game_dir))
-    if spec.profile:
-        guarded.append(timelog_path)
+    guarded = bench.guarded_paths(ctx.inst.tf_dir, game_dir, (timelog_path,) if spec.profile else ())
 
-    started_at, started_epoch = _utc_now(), time.time()
+    started_at, started_epoch = bench.utc_now(), time.time()
     began = time.monotonic()
     warnings: list[str] = []
     if stripped_preload:
@@ -425,7 +392,7 @@ def run_load_launch(ctx: bench.Context, spec: LoadSpec, session_dir: Path,
     overall_deadline = began + spec.startup_timeout + max(30.0, LOAD_TIMEOUT_PER_DEMO * max(1, len(items)))
     quiet_limit = max(spec.startup_timeout, LOAD_TIMEOUT_PER_DEMO)
 
-    with bench._CleanupShield() as shield, guard.Guard(guarded, temp_dirs=temp_custom_dirs):
+    with launch.CleanupShield() as shield, guard.Guard(guarded, temp_dirs=temp_custom_dirs):
         guard.sync_game_dir_configs(ctx.inst.tf_dir, game_dir)
         if spec.profile:
             timelog_path.unlink(missing_ok=True)
@@ -449,7 +416,7 @@ def run_load_launch(ctx: bench.Context, spec: LoadSpec, session_dir: Path,
                     if marker.kind == "EXEC" and exec_seen is None:
                         exec_seen = marker.seen
                         notify("exec", {"seconds": exec_seen - began})
-                    elif marker.kind == "LEVELS" and marker.index == 1:
+                    elif marker.kind == "LEVELS" and marker.index == 1 and ctx.comfig is not None:
                         between = tracker.tail.between(("EXEC", None), ("LEVELS", 1)) or ""
                         levels = mastercomfig.parse_level_echo(between.split(), ctx.comfig)
                         wrong = {m: levels.get(m) for m, lv in spec.overrides.items() if levels.get(m) != lv}
@@ -579,38 +546,7 @@ def run_load_benchmark(ctx: bench.Context, spec: LoadSpec, out_dir: Path, launch
     return LoadBenchResult(spec, results, str(out_dir))
 
 
-def paired_delta(base_vals: list[float], cand_vals: list[float]) -> dict:
-    """Paired seconds delta (cand - base) and log-ratio % delta (negative = faster)."""
-    pairs = [(b, c) for b, c in zip(base_vals, cand_vals) if math.isfinite(b) and math.isfinite(c)]
-    n = len(pairs)
-    if n == 0:
-        return {"n": 0, "delta_s": None, "se_s": None, "ci95_low_s": None, "ci95_high_s": None,
-                "pct": None, "ci95_low_pct": None, "ci95_high_pct": None}
-    diffs = [c - b for b, c in pairs]
-    mean_s = mathx.mean(diffs)
-    pos_ratios = [math.log(c / b) for b, c in pairs if b > 0 and c > 0]
-    pct = (math.exp(mathx.mean(pos_ratios)) - 1.0) * 100.0 if len(pos_ratios) == n else None
-    if n < 2:
-        return {"n": n, "delta_s": mean_s, "se_s": None, "ci95_low_s": None, "ci95_high_s": None,
-                "pct": pct, "ci95_low_pct": None, "ci95_high_pct": None}
-    se_s = math.sqrt(mathx.variance(diffs) / n)
-    t_crit = mathx.t_ppf(0.975, n - 1)
-    ci_low_pct = ci_high_pct = None
-    if len(pos_ratios) == n:
-        mean_log = mathx.mean(pos_ratios)
-        se_log = math.sqrt(mathx.variance(pos_ratios) / n)
-        ci_low_pct = (math.exp(mean_log - t_crit * se_log) - 1.0) * 100.0
-        ci_high_pct = (math.exp(mean_log + t_crit * se_log) - 1.0) * 100.0
-    return {
-        "n": n,
-        "delta_s": mean_s,
-        "se_s": se_s,
-        "ci95_low_s": mean_s - t_crit * se_s,
-        "ci95_high_s": mean_s + t_crit * se_s,
-        "pct": pct,
-        "ci95_low_pct": ci_low_pct,
-        "ci95_high_pct": ci_high_pct,
-    }
+paired_delta = stats.paired_delta
 
 
 def compare_loadtimes(ctx: bench.Context, base_spec: LoadSpec, cand_spec: LoadSpec, out_dir: Path, *,
@@ -725,7 +661,7 @@ def format_run_table(result: LoadBenchResult) -> str:
             if metric not in summary:
                 continue
             row = summary[metric]
-            spread = f" (sd {row['sd']:.3f}s)" if row.get("sd") is not None else ""
+            spread = f" (sd {row['stdev']:.3f}s)" if row.get("stdev") is not None else ""
             lines.append(f"  {label:<28}: {row['mean']:>7.3f}s{spread}")
 
     lines.append(
@@ -816,5 +752,5 @@ def metric_object(result: LoadBenchResult, ctx: bench.Context | None = None) -> 
         "out_dir": result.out_dir,
     }
     if ctx is not None:
-        details.update(game_build=ctx.inst.build_id, mastercomfig=ctx.comfig.version)
+        details.update(game_build=ctx.inst.build_id, mastercomfig=ctx.comfig.version if ctx.comfig else None)
     return {"metrics": metrics, "details": details}

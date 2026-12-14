@@ -1,24 +1,21 @@
 # Using tf2bench from other tools
 
-## The contract
+## CLI JSON contract
 
 ```sh
 tf2bench run --json [options]
+tf2bench loadtime run --json [options]
 ```
 
 - **stdout** carries exactly one JSON object and nothing else.
 - **stderr** carries progress and diagnostics.
-- **Exit status:** `0` every launch produced data, `1` a launch failed or produced data that
-  could not be trusted, `2` the request or the machine was not ready and nothing ran, `130`
-  interrupted.
-- **Processes:** the game runs as a child in tf2bench's own process group, so CPU affinity,
-  environment and resource limits set by the caller reach it, and a supervisor that signals
-  the group reaches it too. tf2bench stops the game and waits for it before it returns; on
-  `SIGINT` or `SIGTERM` it does the same and restores your files, normally within two seconds.
-- **Cleanup:** if tf2bench itself is killed with `SIGKILL`, the next invocation stops any
-  leftover benchmark game and restores the files (`tf2bench restore` does only that).
+- **Exit status:** `0` every launch produced data, `1` a launch failed or produced untrustworthy data, `2` invalid request or machine not ready (nothing ran), `130` interrupted (`SIGINT` / `SIGTERM`).
+- **Processes:** the game runs as a child in tf2bench's process group, so CPU affinity, environment variables, and resource limits set by the caller reach it, and signaling the process group stops the game too. On `SIGINT`/`SIGTERM`, tf2bench stops the game and restores guarded files before exiting.
+- **Crash cleanup:** after `SIGKILL`, the next tf2bench invocation kills any leftover benchmark game and restores guarded files (`tf2bench restore` does only that).
 
-## Output
+`tf2bench compare --json` and `tf2bench loadtime compare --json` follow the same stdout/stderr and exit-code contract, printing their `compare.json` payload on stdout.
+
+## `run --json` output
 
 ```json
 {
@@ -35,22 +32,29 @@ tf2bench run --json [options]
     "demo": "sbmrk24.dem",
     "launches": 1, "launches_ok": 1, "passes_per_launch": 2,
     "overrides": {"fpscap": "unlimited", "vsync": "off"},
+    "cvars": {},
+    "mods": [],
+    "vprof": false,
+    "game_dir": null,
+    "client_trace": false,
+    "perf": false,
     "per_launch_avg_fps": [392.6],
     "telemetry": {"cpu_load": 18.5, "gpu_load": 77.0, "gpu_power": 79.0},
-    "warnings": [], "errors": []
+    "warnings": [], "errors": [],
+    "out_dir": "/path/to/results/run-...",
+    "game_build": "12345678",
+    "mastercomfig": "9.100.1"
   }
 }
 ```
 
-Each metric is the mean over launches of that launch's mean over its measured passes. Values
-are always finite numbers; a metric that could not be measured is absent, never zero. The
-names and meanings are stable: if a definition ever changes, the name changes with it.
-Definitions are in [methodology.md](methodology.md#metrics).
+Each metric is the mean over launches of that launch's mean over measured passes. Values are always finite numbers; an unmeasured metric is omitted, never zeroed. `mastercomfig` is `null` when running vanilla TF2 without mastercomfig. Definitions are in [methodology.md](methodology.md#fps-metrics).
+
+`loadtime run --json` uses the same `{metrics, details}` envelope with `"unit": "s"` and `"direction": "lower"` for startup and load-time metrics (`container_s`, `startup_exec_s`, `menu_settle_s`, `startup_total_s`, `cold_load_s`, `warm_reload_s`, `cross_map_load_s`, etc.).
 
 ## schedbench
 
-The object above is schedbench's JSON metric protocol, so a command workload needs no parser
-configuration:
+The `run --json` and `loadtime run --json` objects match [schedbench](https://github.com/Naxeron/schedbench)'s `json` metric protocol directly:
 
 ```toml
 [[workloads]]
@@ -65,26 +69,24 @@ optional = true
 
 Notes for scheduler comparisons:
 
-- One invocation is one game launch: about 20 s of startup, a 20 s warm-up and 82 s per
-  measured pass with the default demo. Keep `timeout` well above that.
-- schedbench sets CPU affinity before it runs the command; the game inherits it. The Steam
-  client itself is not affected.
-- Run schedbench from a directory where `python3 -m tf2bench` resolves (this checkout, or an
-  environment where tf2bench is installed).
-- The frame-time lows (`low_1pct_fps`, `frametime_p99_ms`) are the metrics most sensitive to
-  scheduling; they are also several times noisier than `avg_fps`, so use enough repetitions.
-- Steam must already be running under the same user, and Team Fortress 2 must not be.
+- One invocation is one game launch (~20 s startup, ~20 s warm-up, and ~82 s per measured pass for `sbmrk24.dem`). Keep `timeout` well above that.
+- schedbench sets CPU affinity before running the command; tf2bench preserves it (including inside Flatpak Steam's Sniper subsandbox via `taskset`). Steam itself is unaffected.
+- Frame-time lows (`low_1pct_fps`, `frametime_p99_ms`) are most sensitive to scheduling and noisier than `avg_fps`; use enough repetitions.
+- Steam must already be running under the same user, and TF2 must not be running.
 
-## Python
+## Python API
+
+### Single benchmark
 
 ```python
 from pathlib import Path
 from tf2bench import bench, protocol
 
-ctx = bench.Context.discover()                     # Steam, the game, mastercomfig, your settings
+ctx = bench.Context.discover()   # Steam, TF2, optional mastercomfig, launch options
 spec = bench.BenchSpec(
     demo=Path("demos/sbmrk24.dem"),
-    segments=(bench.Segment(overrides={"shadows": "ultra", "fpscap": "unlimited", "vsync": "off"}, passes=2),),
+    segments=(bench.Segment(cvars={"r_occlusion": "0"}, passes=2),),
+    mods=(Path("/path/to/mod"),),
     mute=True,
 )
 result = bench.run_benchmark(ctx, spec, Path("results/my-run"), launches=1)
@@ -94,11 +96,23 @@ for launch in result.launches:
 print(protocol.metric_object(result, ctx)["metrics"])
 ```
 
-`run_launch` raises `tf2bench.errors.ConfigError` before starting anything when the machine is
-not ready. A launch that ran but cannot be trusted comes back with `ok=False` and the reason in
-`error`; its data is not used.
+### Paired A/B comparison
 
-A launch can hold several `Segment`s. The first is applied at startup, later ones in the main
-menu between playbacks, each with its own warm-up. The optimizer does not use this (it starts
-a new game for every configuration), and settings that only take effect at startup would not
-be measured correctly by it.
+```python
+from pathlib import Path
+from tf2bench import bench
+
+ctx = bench.Context.discover()
+base = bench.BenchSpec(demo=Path("demos/sbmrk24.dem"), segments=(bench.Segment(passes=2),), mute=True)
+cand = bench.BenchSpec(
+    demo=Path("demos/sbmrk24.dem"),
+    segments=(bench.Segment(cvars={"r_occlusion": "0"}, passes=2),),
+    mute=True,
+)
+payload = bench.compare_benchmarks(ctx, base, cand, Path("results/my-compare"), pairs=3)
+print(bench.format_compare_table(payload))
+```
+
+`run_launch` raises `tf2bench.errors.ConfigError` before starting anything when the request or machine state is invalid. A launch that started but produced untrustworthy data returns `LaunchResult(ok=False, error=...)`.
+
+A launch can also hold multiple `Segment`s: the first applies at startup and later segments apply in the main menu between demo playbacks, each with its own warm-up. Prefer separate launches (as `compare_benchmarks` does) whenever a setting requires a full restart to take effect cleanly.

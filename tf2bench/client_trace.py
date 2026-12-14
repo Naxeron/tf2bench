@@ -1,12 +1,14 @@
 """Parse, correlate, summarize, and diff instrumented ``client.so`` traces and ``perf`` profiles.
 
-The instrumented ``source-sdk-2013`` profiling target (``tf2bench_prof``) emits three CSV files
-per measured pass when ``tf2bench_trace_start`` / ``tf2bench_trace_stop`` run:
+The instrumented ``source-sdk-2013`` profiling target (``tf2bench_prof``) emits up to five CSV
+files per measured pass when ``tf2bench_trace_start`` / ``tf2bench_trace_stop`` run:
 
 - ``client_trace_pN.csv`` (compressed to ``.csv.gz``): per-frame stage timings on ``CLOCK_MONOTONIC``
   tagged with exact ``demo_tick``.
 - ``client_trace_pN.hud.csv``: per-HUD-panel self paint cost (via ``Panel::PaintTraverse``).
 - ``client_trace_pN.particles.csv``: per-particle-effect main-thread ``Update`` and ``Simulate`` cost.
+- ``client_trace_pN.models.csv``: per-model ``SetupBones`` and ``DrawModel`` cost and bone masks.
+- ``client_trace_pN.entities.csv``: per-entity-class ``Think``, ``Simulate``, and ``OnDataChanged`` cost.
 
 Because both MangoHud's frame log (anchored to ``time.monotonic()``) and ``client.so`` use
 ``CLOCK_MONOTONIC``, MangoHud frame-time spikes (1% / 0.1% lows, ``max_ms``) can be correlated
@@ -18,7 +20,6 @@ from __future__ import annotations
 import csv
 import gzip
 import json
-import math
 import os
 import re
 import statistics
@@ -27,6 +28,7 @@ from bisect import bisect_right
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from . import stats
 from .errors import ConfigError
 
 STAGE_COLUMNS: tuple[tuple[str, str], ...] = (
@@ -440,13 +442,6 @@ def parse_entities(path: Path) -> list[EntityEntry]:
     return entries
 
 
-def _percentile(sorted_values: list[float], pct: float) -> float:
-    if not sorted_values:
-        return 0.0
-    idx = min(len(sorted_values) - 1, max(0, int(math.ceil(pct * len(sorted_values))) - 1))
-    return sorted_values[idx]
-
-
 def _make_spike(row: FrameRow, mangohud_ms: float | None = None) -> SpikeEntry:
     client_ms = row.client_total_us / 1000.0
     other_ms = (mangohud_ms - client_ms) if mangohud_ms is not None else None
@@ -564,7 +559,7 @@ def build_report(
             name=col,
             label=label,
             mean_us=round(sum(vals) / n, 2),
-            p99_us=round(_percentile(s_vals, 0.99), 2),
+            p99_us=round(stats.percentile(s_vals, 0.99), 2),
             max_us=round(vals[max_idx], 2),
             max_tick=rows[max_idx].demo_tick,
         ))
@@ -588,7 +583,7 @@ def build_report(
         frames=n,
         duration_s=round(duration_s, 3),
         avg_client_ms=round(sum(client_ms) / n, 3),
-        p99_client_ms=round(_percentile(client_ms, 0.99), 3),
+        p99_client_ms=round(stats.percentile(client_ms, 0.99), 3),
         max_client_ms=round(client_ms[-1], 3),
         setup_bones_calls_per_frame=round(sum(r.setup_bones_calls for r in rows) / n, 1),
         draw_model_calls_per_frame=round(sum(r.draw_model_calls for r in rows) / n, 1),
@@ -739,6 +734,34 @@ def format_diff(base: ClientTraceReport, cand: ClientTraceReport, *, top: int = 
         lines.append(f"  {'effect':<42} {'base us':>8} {'cand us':>8} {'delta':>8}")
         for name, bv, cv, dv in part_deltas[:top]:
             lines.append(f"  {name:<42} {bv:>8.2f} {cv:>8.2f} {dv:>+8.2f}")
+
+    b_mod = {m.model: m for m in base.models}
+    c_mod = {m.model: m for m in cand.models}
+    mod_deltas = []
+    for name in set(b_mod) | set(c_mod):
+        bv = b_mod[name].total_avg_frame_us if name in b_mod else 0.0
+        cv = c_mod[name].total_avg_frame_us if name in c_mod else 0.0
+        mod_deltas.append((name, bv, cv, cv - bv))
+    mod_deltas.sort(key=lambda row: abs(row[3]), reverse=True)
+    if mod_deltas:
+        lines.append(f"\nTop {min(top, len(mod_deltas))} model deltas (SetupBones + DrawModel, us/frame):")
+        lines.append(f"  {'model':<54} {'base us':>8} {'cand us':>8} {'delta':>8}")
+        for name, bv, cv, dv in mod_deltas[:top]:
+            lines.append(f"  {name[:54]:<54} {bv:>8.2f} {cv:>8.2f} {dv:>+8.2f}")
+
+    b_ent = {e.classname: e for e in base.entities}
+    c_ent = {e.classname: e for e in cand.entities}
+    ent_deltas = []
+    for name in set(b_ent) | set(c_ent):
+        bv = b_ent[name].avg_frame_us if name in b_ent else 0.0
+        cv = c_ent[name].avg_frame_us if name in c_ent else 0.0
+        ent_deltas.append((name, bv, cv, cv - bv))
+    ent_deltas.sort(key=lambda row: abs(row[3]), reverse=True)
+    if ent_deltas:
+        lines.append(f"\nTop {min(top, len(ent_deltas))} entity class deltas (us/frame):")
+        lines.append(f"  {'classname':<32} {'base us':>8} {'cand us':>8} {'delta':>8}")
+        for name, bv, cv, dv in ent_deltas[:top]:
+            lines.append(f"  {name:<32} {bv:>8.2f} {cv:>8.2f} {dv:>+8.2f}")
 
     return "\n".join(lines)
 

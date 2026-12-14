@@ -251,6 +251,17 @@ class LoadOverlayAndPlanTest(unittest.TestCase):
         cfg_pre = (overlay_pre / "cfg/tf2bench_load.cfg").read_text()
         self.assertIn("wait 20; echo TF2BENCH_MENU; echo TF2BENCH_DONE", cfg_pre)
 
+        # Vanilla TF2 without mastercomfig omits modules.cfg and module_levels.
+        vanilla_ctx = bench.Context(
+            self.fx.ctx.inst, None, mastercomfig.UserConfig("", {}, None), self.fx.ctx.launch_options,
+        )
+        overlay_van = self.fx.root / "overlay_vanilla"
+        loadtime.build_load_overlay(vanilla_ctx, loadtime.LoadSpec(startup_only=True), overlay_van, [])
+        self.assertFalse((overlay_van / "cfg/overrides/modules.cfg").exists())
+        self.assertNotIn("module_levels", (overlay_van / "cfg/tf2bench_load.cfg").read_text())
+        with self.assertRaises(ConfigError):
+            loadtime.preflight_load(vanilla_ctx, loadtime.LoadSpec(startup_only=True, overrides={"lod": "low"}))
+
 
 class LoadTrackerAndMockLaunchTest(unittest.TestCase):
     def setUp(self):
@@ -340,6 +351,12 @@ class LoadTrackerAndMockLaunchTest(unittest.TestCase):
         self.assertAlmostEqual(d["delta_s"], -2.0, places=4)
         self.assertLess(d["pct"], -19.0)
         self.assertLess(d["ci95_high_s"], -1.5)
+
+        spec = loadtime.LoadSpec(startup_only=True)
+        r1 = loadtime.LoadLaunchResult(True, None, 1.0, 5.0, 0.5, 5.5, [], {}, [], 10, 100, "t", 1.0, 6.0, "/tmp/1")
+        r2 = loadtime.LoadLaunchResult(True, None, 1.2, 5.2, 0.5, 5.7, [], {}, [], 10, 100, "t", 2.0, 6.2, "/tmp/2")
+        table = loadtime.format_run_table(loadtime.LoadBenchResult(spec, [r1, r2], "/tmp/out"))
+        self.assertIn("(sd ", table)
 
 
 class LoadtimeCliTest(unittest.TestCase):

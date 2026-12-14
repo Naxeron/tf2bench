@@ -15,6 +15,7 @@ import os
 import re
 import signal
 import subprocess
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -79,12 +80,28 @@ class LaunchPlan:
     marker: str = ""                                       # unique overlay path for finding subsandbox PIDs
 
 
-def _is_within(path: Path, parent: Path) -> bool:
-    try:
-        path.resolve().relative_to(parent.resolve())
-        return True
-    except ValueError:
-        return False
+class CleanupShield:
+    """Keep a second Ctrl-C or SIGTERM from cutting cleanup short.
+
+    A supervisor typically sends SIGINT, then SIGTERM a moment later. Once tf2bench is already
+    stopping the game and restoring files, further signals are ignored until that is done.
+    """
+
+    def __init__(self) -> None:
+        self._previous: dict[int, object] = {}
+
+    def __enter__(self) -> "CleanupShield":
+        return self
+
+    def engage(self) -> None:
+        if not self._previous and threading.current_thread() is threading.main_thread():
+            for signum in (signal.SIGINT, signal.SIGTERM):
+                self._previous[signum] = signal.signal(signum, signal.SIG_IGN)
+
+    def __exit__(self, *_exc) -> None:
+        for signum, handler in self._previous.items():
+            signal.signal(signum, handler)
+        self._previous = {}
 
 
 def _parse_cpu_list(spec: str) -> set[int]:

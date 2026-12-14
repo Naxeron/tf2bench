@@ -57,5 +57,5 @@ def metric_object(result: BenchResult, ctx: Context | None = None) -> dict:
         "out_dir": result.out_dir,
     }
     if ctx is not None:
-        details.update(game_build=ctx.inst.build_id, mastercomfig=ctx.comfig.version)
+        details.update(game_build=ctx.inst.build_id, mastercomfig=ctx.comfig.version if ctx.comfig else None)
     return {"metrics": metrics, "details": details}

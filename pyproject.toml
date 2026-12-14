@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "tf2bench"
 version = "0.1.0"
-description = "Automated Team Fortress 2 benchmarking and mastercomfig module optimization"
+description = "Automated Team Fortress 2 FPS, load-time, and CPU benchmarking tool"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = []
@@ -19,7 +19,4 @@ classifiers = [
 tf2bench = "tf2bench.cli:main"
 
 [tool.setuptools]
-packages = ["tf2bench", "tf2bench.capture", "tf2bench.optimize"]
-
-[tool.setuptools.package-data]
-tf2bench = ["data/*.toml", "profiles/*.toml"]
+packages = ["tf2bench", "tf2bench.capture"]

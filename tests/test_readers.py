@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from tf2bench import demo, mastercomfig, space, steam, vdf
+from tf2bench import demo, mastercomfig, steam, vdf
 from tf2bench.errors import ConfigError
 from tf2bench.vpk import VpkFile
 
@@ -192,8 +192,10 @@ class MastercomfigTest(unittest.TestCase):
             self.assertTrue(rendered.startswith("lod=high // mine\nbind x y"))
             self.assertEqual(mastercomfig.parse_assignments(rendered)["lod"], "low")   # tf2bench's line comes last
 
-    def test_missing_vpk_is_a_config_error(self):
+    def test_missing_vpk_is_optional_for_discover_and_error_for_find_vpk(self):
         with tempfile.TemporaryDirectory() as tmp:
+            self.assertIsNone(mastercomfig.find_optional(Path(tmp)))
+            self.assertIsNone(mastercomfig.discover(Path(tmp)))
             with self.assertRaises(ConfigError):
                 mastercomfig.find_vpk(Path(tmp))
 
@@ -229,56 +231,6 @@ class MastercomfigTest(unittest.TestCase):
             (tf2 / "custom").mkdir(parents=True)
             (tf2 / "custom" / "hook.vpk").write_bytes(build_vpk({"cfg/app/setup_hook.cfg": b"preset=medium-low\n"}))
             self.assertEqual(mastercomfig.read_user_config(tf2).preset, "medium-low")
-
-
-class SpaceTest(unittest.TestCase):
-    META = {"forced": {"fpscap": "unlimited", "vsync": "off"},
-            "groups": {"visual": ["lod", "shadows", "decals", "post_processing", "gone"], "sound": ["sound"]},
-            "ladders": {"post_processing": ["off", "low", "calm", "removed"]},
-            "pinned": {"modules": ["fpscap", "vsync", "sprays", "jigglebones"]}, "hints": {"gpu": ["shadows"]}}
-
-    def comfig(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            return mastercomfig.load(write_comfig_vpk(Path(tmp)))
-
-    def test_builds_from_installed_levels(self):
-        built = space.build(self.comfig(), metadata=self.META)
-        self.assertEqual([m.name for m in built.modules], ["lod", "shadows", "decals", "post_processing"])
-        self.assertEqual(built["decals"].ladder, ("off", "low", "medium"))
-        constrained = space.build(self.comfig(), metadata=self.META, effective={"sprays": "keep"})
-        self.assertEqual(constrained["decals"].ladder, ("low", "medium"))
-        self.assertIn("sprays=keep", " ".join(constrained.notes))
-        unlocked = space.build(self.comfig(), metadata=self.META, effective={"sprays": "keep"}, pins={"sprays": "off"})
-        self.assertEqual(unlocked["decals"].ladder, ("off", "low", "medium"))
-        self.assertEqual(built["post_processing"].ladder, ("off", "low", "calm"))
-        self.assertTrue(built["shadows"].gpu_hint)
-        self.assertEqual(built.floor(), {"lod": "low", "shadows": "off", "decals": "off", "post_processing": "off"})
-        self.assertEqual(built.ceiling()["shadows"], "ultra")
-        notes = " ".join(built.notes)
-        self.assertIn("gone: not defined", notes)
-        self.assertIn("removed", notes)
-        self.assertIn("brand_new: unknown", notes)
-        self.assertEqual(built.overrides({"lod": "high"}), {"lod": "high", "fpscap": "unlimited", "vsync": "off"})
-        with self.assertRaises(ConfigError):
-            built.overrides({"fpscap": "400"})
-
-    def test_only_groups_and_pins(self):
-        comfig = self.comfig()
-        self.assertEqual([m.name for m in space.build(comfig, only=["shadows"], metadata=self.META).modules], ["shadows"])
-        pinned = space.build(comfig, pins={"lod": "high"}, metadata=self.META)
-        self.assertNotIn("lod", [m.name for m in pinned.modules])
-        self.assertEqual(pinned.overrides({})["lod"], "high")
-        with self.assertRaises(ConfigError):
-            space.build(comfig, only=["fpscap"], metadata=self.META)
-        with self.assertRaises(ConfigError):
-            space.build(comfig, groups=["nonsense"], metadata=self.META)
-
-    def test_shipped_metadata_is_consistent(self):
-        meta = space.load_metadata()
-        searched = [name for group in meta["groups"].values() for name in group]
-        self.assertEqual(len(searched), len(set(searched)))
-        self.assertFalse(set(searched) & set(meta["pinned"]["modules"]))
-        self.assertEqual(set(meta["groups"]), set(space.GROUP_NAMES))
 
 
 class LaunchOptionsTest(unittest.TestCase):

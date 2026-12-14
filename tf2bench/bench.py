@@ -1,13 +1,13 @@
-"""Benchmark configurations: start the game, play the demo in real time, measure a window.
+"""Benchmark configurations: start the game, play a demo in real time, measure a window.
 
 A launch is a sequence of *segments*. Each segment is one configuration: the first is applied
-by mastercomfig's normal startup path, later ones are applied in the main menu between demo
-playbacks, the way a player would from the console. Every segment plays the demo once as a
-fast, discarded warm-up and then ``passes`` times at normal speed.
+on startup (via optional mastercomfig module overrides and/or cvars), and later segments are
+applied in the main menu between demo playbacks. Every segment plays the demo once as a fast,
+discarded warm-up and then ``passes`` times at normal speed.
 
 Demo action files make the engine print markers at exact ticks; MangoHud logs every presented
-frame between them. See ``docs/methodology.md`` for why this is not a ``timedemo``, and for
-why configurations are compared inside one launch whenever possible.
+frame between them. See ``docs/methodology.md`` for why this uses real-time playback rather
+than ``timedemo``.
 """
 
 from __future__ import annotations
@@ -16,16 +16,16 @@ import datetime
 import gzip
 import json
 import os
+import random
 import shutil
 import signal
 import subprocess
 import tempfile
-import threading
 import time
 from bisect import bisect_left
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Sequence
 
 from . import client_trace, demo as demo_files
 from . import guard, launch, mastercomfig, stats, steam, vpk, vprof
@@ -42,6 +42,8 @@ MIN_WINDOW_TICKS = 400
 REALTIME_TOLERANCE = 0.002       # window wall time may differ from tick time by this fraction
 LOAD_SECONDS = 45.0              # generous allowance for one map load
 METRIC_NAMES = ("avg_fps", "low_1pct_fps", "low_0p1pct_fps", "frametime_p99_ms", "frametime_max_ms")
+FORCED_MODULES: dict[str, str] = {"fpscap": "unlimited", "vsync": "off"}
+FORCED_CVARS: dict[str, str] = {"fps_max": "0", "mat_vsync": "0"}
 Progress = Callable[[str, dict], None]
 
 
@@ -133,15 +135,95 @@ class Context:
     """Facts about this machine, discovered once per invocation."""
 
     inst: steam.Installation
-    comfig: mastercomfig.Mastercomfig
+    comfig: mastercomfig.Mastercomfig | None
     user: mastercomfig.UserConfig
     launch_options: steam.LaunchOptions
 
     @classmethod
     def discover(cls) -> "Context":
         inst = steam.discover()
-        comfig = mastercomfig.load(mastercomfig.find_vpk(inst.tf_dir))
-        return cls(inst, comfig, mastercomfig.read_user_config(inst.tf_dir), steam.user_launch_options(inst.steam_root))
+        comfig = mastercomfig.discover(inst.tf_dir)
+        user = mastercomfig.read_user_config(inst.tf_dir) if comfig is not None else mastercomfig.UserConfig("", {}, None)
+        return cls(inst, comfig, user, steam.user_launch_options(inst.steam_root))
+
+
+def forced_overrides(comfig: mastercomfig.Mastercomfig | None) -> dict[str, str]:
+    """Mastercomfig overrides always applied to FPS benchmarks when mastercomfig is installed."""
+    if comfig is None:
+        return {}
+    return {k: v for k, v in FORCED_MODULES.items() if k in comfig.modules and v in comfig.modules[k]}
+
+
+def validate_overrides(comfig: mastercomfig.Mastercomfig | None, selection: dict[str, str]) -> None:
+    """Validate mastercomfig module overrides, or reject them when mastercomfig is absent."""
+    if not selection:
+        return
+    if comfig is None:
+        raise ConfigError("mastercomfig is not installed; --set requires mastercomfig (use --cvar instead).")
+    comfig.validate(selection)
+
+
+def utc_now() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def prepare_work_dir(inst: steam.Installation, session_dir: Path, control_name: str, *,
+                     game_dir: Path | None = None, tmp_prefix: str = "tf2b-") -> Path:
+    """Pick the scratch directory for overlay/mod staging (respecting Flatpak and Source's 512-byte cmdline cap)."""
+    fp_home = inst.flatpak_home
+    if fp_home is not None:
+        work_dir = fp_home / ".cache" / "tf2bench" / control_name
+    elif game_dir is not None and not steam.IS_WINDOWS:
+        work_dir = Path(tempfile.mkdtemp(prefix=tmp_prefix))
+    else:
+        work_dir = session_dir
+    work_dir.mkdir(parents=True, exist_ok=True)
+    return work_dir
+
+
+def guarded_paths(tf_dir: Path, game_dir: Path | None = None, extra: Sequence[Path] = ()) -> list[Path]:
+    """Config files to protect under ``guard.Guard`` across ``tf_dir``, optional ``game_dir``, and extras."""
+    paths = guard.guarded_files(tf_dir)
+    if game_dir is not None and game_dir.resolve() != tf_dir.resolve():
+        paths.extend(guard.guarded_files(game_dir))
+    paths.extend(extra)
+    return paths
+
+
+def resolve_user_launch(ctx: Context, launch_args: tuple[str, ...] | None, launch_env: dict[str, str] | None, *,
+                        strip_preloader: bool = True, mute: bool = False) -> tuple[list[str], list[str], dict[str, str]]:
+    """Resolve user launch args/env, optional preloader stripping, and Linux dummy audio silencing."""
+    raw_user_args = launch_args if launch_args is not None else ctx.launch_options.args
+    if strip_preloader:
+        user_args, stripped = launch.strip_conflicting_user_args(raw_user_args, ctx.inst.tf_dir)
+    else:
+        user_args, stripped = list(raw_user_args), []
+    user_env = (launch_env if launch_env is not None
+                else ({} if launch_args is not None else ctx.launch_options.env))
+    # Silence through SDL's dummy audio device: the engine still mixes every sound, nothing is heard.
+    silence = {"SDL_AUDIODRIVER": "dummy"} if mute and not steam.IS_WINDOWS else {}
+    return user_args, stripped, {**user_env, **silence}
+
+
+def validate_mods(mods: Sequence[Path]) -> None:
+    for mod in mods:
+        resolved = Path(mod).expanduser()
+        if not (resolved.is_dir() or (resolved.is_file() and resolved.suffix.lower() == ".vpk")):
+            raise ConfigError(f"Mod path must be an existing directory or .vpk file: {mod}")
+
+
+def preflight_host(ctx: Context) -> None:
+    """Verify Steam is running, Flatpak launcher is reachable, and no TF2 instance is active."""
+    if not steam.steam_running(ctx.inst.steam_root):
+        raise ConfigError("Steam is not running. Start Steam and log in, then try again.")
+    if ctx.inst.is_flatpak and not steam.flatpak_launcher_bus(ctx.inst):
+        raise ConfigError(
+            "Flatpak Steam's Steam Runtime launcher service (LaunchAlongsideSteam) is not reachable; "
+            "wait for Steam to finish starting or restart Steam."
+        )
+    launch.kill_stale(ctx.inst)
+    if steam.game_pids(ctx.inst.game_root):
+        raise ConfigError("Team Fortress 2 is already running. Close it before benchmarking.")
 
 
 def window_ticks(header: demo_files.DemoHeader, spec: BenchSpec) -> tuple[int, int]:
@@ -165,7 +247,7 @@ def _stage_file(source: Path, target: Path) -> None:
         shutil.copyfile(source, target)
 
 
-def _stage_demo(source: Path, target: Path) -> None:
+def stage_demo(source: Path, target: Path) -> None:
     _stage_file(source, target)
 
 
@@ -312,43 +394,56 @@ def build_overlay(ctx: Context, spec: BenchSpec, overlay: Path, header: demo_fil
                   start: int, end: int, *, trace_dir: Path | None = None) -> None:
     """Write the throwaway search-path directory that carries this launch's configurations."""
     cfg_dir = overlay / "cfg"
-    (cfg_dir / "overrides").mkdir(parents=True)
     first = spec.segments[0]
-    (cfg_dir / "overrides" / "modules.cfg").write_text(
-        mastercomfig.render_modules_cfg(ctx.user.modules_text, first.overrides), encoding="utf-8")
-    # mastercomfig runs this file whenever it applies its "game overrides" (on class spawn).
-    own_overrides = ctx.inst.tf_dir / "cfg" / "overrides" / "game_overrides.cfg"
-    existing = own_overrides.read_text(encoding="utf-8", errors="replace") if own_overrides.is_file() else ""
-    (cfg_dir / "overrides" / "game_overrides.cfg").write_text(
-        existing.rstrip("\n") + f"\necho {markers.token('GO')}\n", encoding="utf-8")
+    has_comfig = ctx.comfig is not None
+    if has_comfig:
+        (cfg_dir / "overrides").mkdir(parents=True)
+        (cfg_dir / "overrides" / "modules.cfg").write_text(
+            mastercomfig.render_modules_cfg(ctx.user.modules_text, first.overrides), encoding="utf-8")
+        # mastercomfig runs this file whenever it applies its "game overrides" (on class spawn).
+        own_overrides = ctx.inst.tf_dir / "cfg" / "overrides" / "game_overrides.cfg"
+        existing = own_overrides.read_text(encoding="utf-8", errors="replace") if own_overrides.is_file() else ""
+        (cfg_dir / "overrides" / "game_overrides.cfg").write_text(
+            existing.rstrip("\n") + f"\necho {markers.token('GO')}\n", encoding="utf-8")
+    else:
+        cfg_dir.mkdir(parents=True, exist_ok=True)
 
     # Neutralize casual-pre-loader's cfg/w/config.cfg (map itemtest; disconnect) even if invoked via autoexec.cfg.
     (cfg_dir / "w").mkdir(exist_ok=True)
     (cfg_dir / "w" / "config.cfg").write_text("// Disabled by tf2bench overlay during demo playback.\n", encoding="utf-8")
 
-    lines = [f"echo {markers.token('BEGIN')}", "module_levels", f"echo {markers.token('LEVELS', 1)}"]
-    lines += [f"{name} {value}" for name, value in first.cvars.items()]
+    if has_comfig:
+        lines = [f"echo {markers.token('BEGIN')}", "module_levels", f"echo {markers.token('LEVELS', 1)}"]
+        first_cvars = first.cvars
+    else:
+        lines = [f"echo {markers.token('BEGIN')}"]
+        first_cvars = {**FORCED_CVARS, **first.cvars}
+    lines += [f"{name} {value}" for name, value in first_cvars.items()]
     if spec.mute and steam.IS_WINDOWS:
         lines.append("volume 0")          # no dummy audio device there; this may skip some mixing work
     lines.append(f"playdemo {_first_demo(spec, 1)}")
     (cfg_dir / f"{RUN_CFG}.cfg").write_text("\n".join(lines) + "\n", encoding="utf-8")
     for number, segment in enumerate(spec.segments[1:], 2):
-        # Applied in the main menu between playbacks: point every module at its level, then let
-        # mastercomfig run them all, exactly as its own apply_overrides command does.
-        lines = [f"{module}={level}" for module, level in segment.overrides.items()]
-        lines += ["run_modules", *(f"{name} {value}" for name, value in segment.cvars.items()),
-                  f"echo {markers.token('APPLY', number)}", "module_levels", f"echo {markers.token('LEVELS', number)}",
-                  f"playdemo {_first_demo(spec, number)}"]
+        # Applied in the main menu between playbacks.
+        if has_comfig:
+            lines = [f"{module}={level}" for module, level in segment.overrides.items()]
+            lines += ["run_modules", *(f"{name} {value}" for name, value in segment.cvars.items()),
+                      f"echo {markers.token('APPLY', number)}", "module_levels", f"echo {markers.token('LEVELS', number)}",
+                      f"playdemo {_first_demo(spec, number)}"]
+        else:
+            lines = [*(f"{name} {value}" for name, value in segment.cvars.items()),
+                     f"echo {markers.token('APPLY', number)}",
+                     f"playdemo {_first_demo(spec, number)}"]
         (cfg_dir / f"tf2bench_seg{number}.cfg").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     last = end + TAIL_TICKS
     seek_target = (start - SEEK_LEAD_TICKS) if start > SEEK_LEAD_TICKS + 100 else None
     # SourceTV demos have no local player, so no class config runs mastercomfig's overrides for us.
-    settle = [] if header.is_pov else [demo_files.Action(10, "run_game_overrides")]
+    settle = [demo_files.Action(10, "run_game_overrides")] if (has_comfig and not header.is_pov) else []
     pass_index = 0
     for number, segment in enumerate(spec.segments, 1):
         if spec.warmup_scale > 0:
-            _stage_demo(spec.demo, overlay / f"tf2bench_w{number}.dem")
+            stage_demo(spec.demo, overlay / f"tf2bench_w{number}.dem")
             warmup_actions = list(settle)
             if seek_target is not None:
                 warmup_actions.append(demo_files.Action(20, f"demo_gototick {seek_target} 0 0"))
@@ -365,7 +460,7 @@ def build_overlay(ctx: Context, spec: BenchSpec, overlay: Path, header: demo_fil
                 chain = f"disconnect; developer 0; exec tf2bench_seg{number + 1}"
             else:
                 chain = f"disconnect; developer 0; echo {markers.token('DONE')}"
-            _stage_demo(spec.demo, overlay / f"tf2bench_p{pass_index}.dem")
+            stage_demo(spec.demo, overlay / f"tf2bench_p{pass_index}.dem")
             pass_actions = [
                 demo_files.Action(5, "demo_timescale 1"),
             ]
@@ -401,10 +496,7 @@ def preflight(ctx: Context, spec: BenchSpec) -> None:
     """Refuse to start when the launch cannot work; raises ConfigError with what to do."""
     if not spec.demo.is_file():
         raise ConfigError(f"Demo file not found: {spec.demo}")
-    for mod in spec.mods:
-        resolved = Path(mod).expanduser()
-        if not (resolved.is_dir() or (resolved.is_file() and resolved.suffix.lower() == ".vpk")):
-            raise ConfigError(f"Mod path must be an existing directory or .vpk file: {mod}")
+    validate_mods(spec.mods)
     validate_game_dir(spec.game_dir)
     if spec.client_trace and spec.game_dir is None:
         raise ConfigError("--client-trace requires --game-dir pointing to the instrumented client.so mod directory.")
@@ -427,15 +519,13 @@ def preflight(ctx: Context, spec: BenchSpec) -> None:
         raise ConfigError("Every segment needs at least one measured pass")
     first = spec.segments[0]
     for segment in spec.segments:
-        ctx.comfig.validate(segment.overrides)
+        validate_overrides(ctx.comfig, segment.overrides)
         if set(segment.overrides) != set(first.overrides) or set(segment.cvars) != set(first.cvars):
             raise ConfigError("Every segment of a launch must set the same modules and console variables, "
                               "otherwise a value from an earlier segment would silently carry over")
     if steam.IS_WINDOWS:
         raise ConfigError("Benchmark launches are not supported on Windows yet: frame capture through PresentMon "
                           "is not wired up (see tf2bench/capture/presentmon.py).")
-    if not steam.steam_running(ctx.inst.steam_root):
-        raise ConfigError("Steam is not running. Start Steam and log in, then try again.")
     runtime_branch = steam.flatpak_runtime_branch() if ctx.inst.is_flatpak else None
     if not mangohud.installed(flatpak=ctx.inst.is_flatpak, runtime_branch=runtime_branch):
         if ctx.inst.is_flatpak:
@@ -444,49 +534,14 @@ def preflight(ctx: Context, spec: BenchSpec) -> None:
                 f"MangoHud Flatpak Vulkan layer is not installed; install {mangohud.FLATPAK_MANGOHUD_EXT}{suffix}."
             )
         raise ConfigError("MangoHud is not installed; tf2bench needs it to record frame times.")
+    preflight_host(ctx)
     if ctx.inst.is_flatpak:
         bus = steam.flatpak_launcher_bus(ctx.inst)
-        if not bus:
-            raise ConfigError(
-                "Flatpak Steam's Steam Runtime launcher service (LaunchAlongsideSteam) is not reachable; "
-                "wait for Steam to finish starting or restart Steam."
-            )
-        if ctx.inst.launch_client is not None and not mangohud.flatpak_mounted(ctx.inst.launch_client, bus):
+        if bus and ctx.inst.launch_client is not None and not mangohud.flatpak_mounted(ctx.inst.launch_client, bus):
             raise ConfigError(
                 "MangoHud Flatpak Vulkan layer is installed on disk, but not loaded in the running Steam instance; "
                 "restart Steam so Flatpak mounts it."
             )
-    launch.kill_stale(ctx.inst)
-    if steam.game_pids(ctx.inst.game_root):
-        raise ConfigError("Team Fortress 2 is already running. Close it before benchmarking.")
-
-
-class _CleanupShield:
-    """Keep a second Ctrl-C or SIGTERM from cutting cleanup short.
-
-    A supervisor typically sends SIGINT, then SIGTERM a moment later. Once tf2bench is already
-    stopping the game and restoring files, further signals are ignored until that is done.
-    """
-
-    def __init__(self) -> None:
-        self._previous: dict[int, object] = {}
-
-    def __enter__(self) -> "_CleanupShield":
-        return self
-
-    def engage(self) -> None:
-        if not self._previous and threading.current_thread() is threading.main_thread():
-            for signum in (signal.SIGINT, signal.SIGTERM):
-                self._previous[signum] = signal.signal(signum, signal.SIG_IGN)
-
-    def __exit__(self, *_exc) -> None:
-        for signum, handler in self._previous.items():
-            signal.signal(signum, handler)
-        self._previous = {}
-
-
-def _utc_now() -> str:
-    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def estimate_seconds(spec: BenchSpec, header: demo_files.DemoHeader, startup: float = 26.0) -> float:
@@ -519,16 +574,7 @@ def run_launch(ctx: Context, spec: BenchSpec, session_dir: Path, progress: Progr
     game_dir = validate_game_dir(spec.game_dir)
     session_dir.mkdir(parents=True, exist_ok=True)
     control_name = f"tf2bench-{os.getpid()}-{int(time.time() * 1000) % 100000000}"
-    # Under Flatpak Steam stage in its persistent home; with a custom -game dir use a short /tmp dir
-    # so -game + -insert_search_path stays well below Source's 512-byte command-line limit.
-    fp_home = ctx.inst.flatpak_home
-    if fp_home is not None:
-        work_dir = fp_home / ".cache" / "tf2bench" / control_name
-    elif game_dir is not None and not steam.IS_WINDOWS:
-        work_dir = Path(tempfile.mkdtemp(prefix="tf2b-"))
-    else:
-        work_dir = session_dir
-    work_dir.mkdir(parents=True, exist_ok=True)
+    work_dir = prepare_work_dir(ctx.inst, session_dir, control_name, game_dir=game_dir, tmp_prefix="tf2b-")
     overlay = work_dir / launch.OVERLAY_MARK
     if overlay.exists():
         shutil.rmtree(overlay)
@@ -549,16 +595,13 @@ def run_launch(ctx: Context, spec: BenchSpec, session_dir: Path, progress: Progr
         config_path.write_text(config_text, encoding="utf-8")
         if work_dir != session_dir:
             (session_dir / "mangohud.conf").write_text(config_text, encoding="utf-8")
-        raw_user_args = spec.launch_args if spec.launch_args is not None else ctx.launch_options.args
-        user_args, stripped_preload_args = launch.strip_conflicting_user_args(raw_user_args, ctx.inst.tf_dir)
-        user_env = (spec.launch_env if spec.launch_env is not None
-                    else ({} if spec.launch_args is not None else ctx.launch_options.env))
-        # Silence through SDL's dummy audio device: the engine still mixes every sound, nothing is heard.
-        silence = {"SDL_AUDIODRIVER": "dummy"} if spec.mute and not steam.IS_WINDOWS else {}
+        user_args, stripped_preload_args, base_env = resolve_user_launch(
+            ctx, spec.launch_args, spec.launch_env, strip_preloader=True, mute=spec.mute,
+        )
         plan = launch.plan_launch(
             ctx.inst, overlay=overlay, session_dir=work_dir, user_args=user_args, console_log=CONSOLE_LOG,
             exec_cfg=RUN_CFG, extra_args=spec.extra_args,
-            extra_env={**user_env, **silence, **mangohud.environment(ctx.inst.sandbox_path(config_path)),
+            extra_env={**base_env, **mangohud.environment(ctx.inst.sandbox_path(config_path)),
                        **spec.extra_env},
             extra_search_paths=extra_search_paths, game_dir=game_dir)
     except BaseException:
@@ -571,7 +614,7 @@ def run_launch(ctx: Context, spec: BenchSpec, session_dir: Path, progress: Progr
     console_path = console_root / CONSOLE_LOG
     console_path.unlink(missing_ok=True)
 
-    started_at, started_epoch = _utc_now(), time.time()
+    started_at, started_epoch = utc_now(), time.time()
     began = time.monotonic()
     warnings: list[str] = []
     if stripped_preload_args:
@@ -592,9 +635,7 @@ def run_launch(ctx: Context, spec: BenchSpec, session_dir: Path, progress: Progr
     overall_deadline = began + spec.startup_timeout + estimate_seconds(spec, header) + LOAD_SECONDS * (total + len(spec.segments))
     quiet_limit = max(spec.startup_timeout, pass_seconds + 2 * LOAD_SECONDS)
 
-    guarded = guard.guarded_files(ctx.inst.tf_dir)
-    if game_dir is not None and game_dir.resolve() != ctx.inst.tf_dir.resolve():
-        guarded.extend(guard.guarded_files(game_dir))
+    guarded = guarded_paths(ctx.inst.tf_dir, game_dir)
 
     active_perf: tuple[int, subprocess.Popen] | None = None
 
@@ -612,7 +653,7 @@ def run_launch(ctx: Context, spec: BenchSpec, session_dir: Path, progress: Progr
                 proc.kill()
                 proc.wait(timeout=3.0)
 
-    with _CleanupShield() as shield, guard.Guard(guarded, temp_dirs=temp_custom_dirs):
+    with launch.CleanupShield() as shield, guard.Guard(guarded, temp_dirs=temp_custom_dirs):
         guard.sync_game_dir_configs(ctx.inst.tf_dir, game_dir)
         game = launch.GameProcess(plan, ctx.inst, session_dir / "game.stdout", session_dir / "game.stderr")
         notify("launched", {"session": str(session_dir)})
@@ -633,7 +674,9 @@ def run_launch(ctx: Context, spec: BenchSpec, session_dir: Path, progress: Progr
                     if marker.kind == "BEGIN":
                         startup_seconds = marker.seen - began
                         notify("started", {"seconds": startup_seconds})
-                    elif marker.kind == "LEVELS" and marker.index is not None:
+                    elif marker.kind == "APPLY" and marker.index is not None and ctx.comfig is None:
+                        notify("segment", {"index": marker.index, "of": len(spec.segments)})
+                    elif marker.kind == "LEVELS" and marker.index is not None and ctx.comfig is not None:
                         opening = ("BEGIN", None) if marker.index == 1 else ("APPLY", marker.index)
                         echoed = mastercomfig.parse_level_echo(
                             (tail.between(opening, ("LEVELS", marker.index)) or "").split(), ctx.comfig)
@@ -714,7 +757,7 @@ def run_launch(ctx: Context, spec: BenchSpec, session_dir: Path, progress: Progr
         if work_dir != session_dir:
             shutil.rmtree(work_dir, ignore_errors=True)
     plays = total + (len(spec.segments) if spec.warmup_scale > 0 else 0)
-    if error is None and tail.count("GO") < plays:
+    if error is None and ctx.comfig is not None and tail.count("GO") < plays:
         error = "mastercomfig's game overrides did not run in every playback, so module levels were only partly applied"
     result = LaunchResult(error is None, error, passes, levels, warnings, started_at, started_epoch, startup_seconds,
                           time.monotonic() - began, str(session_dir))
@@ -864,3 +907,154 @@ def run_benchmark(ctx: Context, spec: BenchSpec, out_dir: Path, launches: int = 
             progress("launch", {"number": number, "of": launches})
         results.append(run_launch(ctx, spec, out_dir / "launches" / f"{number:04d}", progress))
     return BenchResult(spec, results, str(out_dir))
+
+
+COMPARE_METRIC_LABELS: tuple[tuple[str, str], ...] = (
+    ("avg_fps", "avg FPS"),
+    ("low_1pct_fps", "1% low FPS"),
+    ("low_0p1pct_fps", "0.1% low FPS"),
+    ("frametime_p99_ms", "p99 ms"),
+    ("frametime_max_ms", "max ms"),
+)
+
+
+def compare_benchmarks(ctx: Context, base_spec: BenchSpec, cand_spec: BenchSpec, out_dir: Path, *,
+                       pairs: int = 2, seed: int = 1, progress: Progress | None = None) -> dict:
+    """Randomized paired A/B FPS benchmark of baseline vs candidate configurations."""
+    if pairs < 1:
+        raise ConfigError("--pairs must be at least 1")
+    preflight(ctx, base_spec)
+    preflight(ctx, cand_spec)
+
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    rng = random.Random(seed)
+    base_launches: list[LaunchResult] = []
+    cand_launches: list[LaunchResult] = []
+    pair_records: list[dict] = []
+
+    for pair_idx in range(1, pairs + 1):
+        order = [("baseline", base_spec), ("candidate", cand_spec)]
+        if rng.random() < 0.5:
+            order.reverse()
+        pair_res: dict[str, LaunchResult] = {}
+        for side, spec in order:
+            if progress:
+                progress("pair_launch", {"pair": pair_idx, "of": pairs, "side": side})
+            lr = run_launch(ctx, spec, out_dir / "launches" / f"pair{pair_idx:02d}_{side}", progress)
+            if progress:
+                progress("pair_result", {"pair": pair_idx, "of": pairs, "side": side, "result": lr})
+            if not lr.ok:
+                raise Tf2benchError(f"pair {pair_idx} [{side}] failed: {lr.error}")
+            pair_res[side] = lr
+        b_lr, c_lr = pair_res["baseline"], pair_res["candidate"]
+        base_launches.append(b_lr)
+        cand_launches.append(c_lr)
+        b_fps, c_fps = b_lr.metric("avg_fps"), c_lr.metric("avg_fps")
+        pair_records.append({
+            "pair": pair_idx,
+            "order": [side for side, _ in order],
+            "baseline_avg_fps": b_fps,
+            "candidate_avg_fps": c_fps,
+            "delta_pct": ((c_fps / b_fps) - 1.0) * 100.0 if b_fps and c_fps else None,
+            "baseline_1pct_fps": b_lr.metric("low_1pct_fps"),
+            "candidate_1pct_fps": c_lr.metric("low_1pct_fps"),
+            "baseline_0p1pct_fps": b_lr.metric("low_0p1pct_fps"),
+            "candidate_0p1pct_fps": c_lr.metric("low_0p1pct_fps"),
+            "baseline_p99_ms": b_lr.metric("frametime_p99_ms"),
+            "candidate_p99_ms": c_lr.metric("frametime_p99_ms"),
+        })
+
+    base_res = BenchResult(base_spec, base_launches, str(out_dir))
+    cand_res = BenchResult(cand_spec, cand_launches, str(out_dir))
+    deltas = {
+        metric: stats.paired_ratio(base_res.launch_means(metric), cand_res.launch_means(metric))
+        for metric in METRIC_NAMES
+    }
+
+    def first_attr(launches: list[LaunchResult], attr: str):
+        return next((getattr(p, attr) for lr in launches for p in lr.passes if getattr(p, attr)), None)
+
+    payload: dict = {
+        "demo": base_spec.demo.name,
+        "pairs": pairs,
+        "passes_per_launch": base_spec.total_passes,
+        "vprof": base_spec.vprof or cand_spec.vprof,
+        "client_trace": base_spec.client_trace or cand_spec.client_trace,
+        "perf": base_spec.perf or cand_spec.perf,
+        "game_dir": str(base_spec.game_dir) if base_spec.game_dir is not None else None,
+        "baseline": {
+            "overrides": dict(base_spec.segments[0].overrides),
+            "cvars": dict(base_spec.segments[0].cvars),
+            "mods": [str(m) for m in base_spec.mods],
+            "extra_args": list(base_spec.extra_args),
+            "summary": base_res.summary(),
+            "telemetry": base_res.telemetry(),
+        },
+        "candidate": {
+            "overrides": dict(cand_spec.segments[0].overrides),
+            "cvars": dict(cand_spec.segments[0].cvars),
+            "mods": [str(m) for m in cand_spec.mods],
+            "extra_args": list(cand_spec.extra_args),
+            "summary": cand_res.summary(),
+            "telemetry": cand_res.telemetry(),
+        },
+        "paired_delta": deltas,
+        "pair_records": pair_records,
+    }
+    if payload["vprof"]:
+        payload["base_vprof"] = first_attr(base_launches, "vprof")
+        payload["cand_vprof"] = first_attr(cand_launches, "vprof")
+    if payload["client_trace"]:
+        payload["base_client_trace"] = first_attr(base_launches, "client_trace")
+        payload["cand_client_trace"] = first_attr(cand_launches, "client_trace")
+    (out_dir / "compare.json").write_text(json.dumps(payload, indent=1), encoding="utf-8")
+    return payload
+
+
+def format_compare_table(payload: dict) -> str:
+    """Human-readable summary table for ``tf2bench compare``."""
+    lines = [
+        f"Compare ({payload['pairs']} paired launch(es), {payload['passes_per_launch']} pass(es) each) on {payload['demo']}",
+        f"  {'pair':>4} {'order':<21} {'base fps':>9} {'cand fps':>9} {'delta':>8} {'base 1%':>8} {'cand 1%':>8}",
+    ]
+    for rec in payload["pair_records"]:
+        order_str = "->".join(s[:4] for s in rec["order"])
+        delta_str = f"{rec['delta_pct']:>+7.2f}%" if rec["delta_pct"] is not None else f"{'-':>8}"
+        lines.append(
+            f"  {rec['pair']:>4} {order_str:<21} {rec['baseline_avg_fps']:>9.2f} {rec['candidate_avg_fps']:>9.2f} "
+            f"{delta_str} {rec['baseline_1pct_fps']:>8.1f} {rec['candidate_1pct_fps']:>8.1f}"
+        )
+    lines.append("")
+    b_sum = payload["baseline"]["summary"]
+    c_sum = payload["candidate"]["summary"]
+    deltas = payload["paired_delta"]
+    for metric, label in COMPARE_METRIC_LABELS:
+        b_mean = b_sum[metric]["mean"]
+        c_mean = c_sum[metric]["mean"]
+        d = deltas[metric]
+        if b_mean is None or c_mean is None or d["pct"] is None:
+            continue
+        ci = (f" (± {d['se_pct']:.2f}%, 95% CI [{d['ci95_low_pct']:+.2f}%, {d['ci95_high_pct']:+.2f}%])"
+              if d["se_pct"] is not None else "")
+        lines.append(f"  {label:<14}: {b_mean:>8.2f} -> {c_mean:>8.2f} ({d['pct']:+.2f}%{ci})")
+    b_gpu = payload["baseline"]["telemetry"].get("gpu_load")
+    c_gpu = payload["candidate"]["telemetry"].get("gpu_load")
+    if b_gpu is not None and c_gpu is not None:
+        lines.append(f"  {'GPU load %':<14}: {b_gpu:>8.1f} -> {c_gpu:>8.1f}")
+
+    if payload.get("base_vprof") and payload.get("cand_vprof"):
+        lines.append("")
+        lines.append(vprof.format_diff(
+            vprof.VprofReport.from_json(payload["base_vprof"]),
+            vprof.VprofReport.from_json(payload["cand_vprof"]),
+            by="self", limit=20,
+        ))
+    if payload.get("base_client_trace") and payload.get("cand_client_trace"):
+        lines.append("")
+        lines.append(client_trace.format_diff(
+            client_trace.ClientTraceReport.from_json(payload["base_client_trace"]),
+            client_trace.ClientTraceReport.from_json(payload["cand_client_trace"]),
+            top=15,
+        ))
+    return "\n".join(lines)

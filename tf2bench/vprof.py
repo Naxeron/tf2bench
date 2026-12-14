@@ -10,8 +10,12 @@ frame), callers must schedule them on separate demo ticks rather than chaining t
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+from .errors import ConfigError
 
 _BEGIN = "******** BEGIN VPROF REPORT ********"
 _END = "******** END VPROF REPORT ********"
@@ -140,6 +144,16 @@ class VprofReport:
             "scopes": [scope.to_json() for scope in self.scopes],
             "subsystems": subsystem_breakdown(self),
         }
+
+    @classmethod
+    def from_json(cls, data: dict) -> "VprofReport":
+        scopes = [VprofScope(**row) for row in data.get("scopes", [])]
+        return cls(
+            frames=data.get("frames"),
+            total_ms=data.get("total_ms"),
+            avg_frame_ms=data.get("avg_frame_ms"),
+            scopes=scopes,
+        )
 
 
 def extract_raw_blocks(console_text: str) -> list[str]:
@@ -418,3 +432,26 @@ def format_diff(base: VprofReport, candidate: VprofReport, *, by: str = "self", 
             f"{r['delta_inc_ms']:>+8.3f} {r['delta_cpf']:>+10.1f}"
         )
     return "\n".join(lines)
+
+
+def load_path(path: Path) -> VprofReport:
+    """Load a saved ``VprofReport`` from a JSON file, run directory, text report, or console.log."""
+    target = Path(path).expanduser().resolve()
+    if not target.exists():
+        raise ConfigError(f"Path not found: {path}")
+    if target.is_dir():
+        candidates = sorted(target.glob("**/vprof_p*.json"))
+        if candidates:
+            return VprofReport.from_json(json.loads(candidates[0].read_text(encoding="utf-8")))
+        txt_candidates = sorted(target.glob("**/vprof_p*.txt")) + sorted(target.glob("**/console.log"))
+        for cand in txt_candidates:
+            reports = parse_console(cand.read_text(encoding="utf-8", errors="replace"))
+            if reports:
+                return reports[0]
+        raise ConfigError(f"No VPROF report found under {target}")
+    if target.suffix.lower() == ".json":
+        return VprofReport.from_json(json.loads(target.read_text(encoding="utf-8")))
+    reports = parse_console(target.read_text(encoding="utf-8", errors="replace"))
+    if not reports:
+        raise ConfigError(f"No VPROF report found in {target}")
+    return reports[0]

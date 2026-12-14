@@ -1,4 +1,4 @@
-"""Launch preparation, the JSON protocol, the optimization runner and the report."""
+"""Launch preparation, vanilla/mastercomfig overlays, JSON protocol, paired compare, and CLI."""
 
 import json
 import math
@@ -8,12 +8,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-import sim_benchmark as sim
-from tf2bench import bench, cli, demo, launch, mastercomfig, protocol, report, space, steam, vdf
+from tf2bench import bench, cli, demo, launch, mastercomfig, protocol, steam, vdf
 from tf2bench.capture import markers
 from tf2bench.errors import ConfigError
-from tf2bench.optimize import runner
-from tf2bench.optimize.runlog import RunLog
 
 
 def write_demo(path: Path, ticks: int = 5241) -> Path:
@@ -27,7 +24,7 @@ def write_demo(path: Path, ticks: int = 5241) -> Path:
 class Fixture:
     """A fake installation in a temporary directory."""
 
-    def __init__(self):
+    def __init__(self, *, with_comfig: bool = True):
         self.tmp = tempfile.TemporaryDirectory()
         root = Path(self.tmp.name)
         game = root / "Team Fortress 2"
@@ -38,10 +35,14 @@ class Fixture:
         self.root = root
         self.demo = write_demo(root / "bench.dem")
         inst = steam.Installation(root, game, "123", root / "sniper")
-        modules = {"lod": ("low", "high", "ultra"), "shadows": ("off", "on"), "fpscap": ("400", "unlimited"),
-                   "vsync": ("off", "on")}
-        comfig = mastercomfig.Mastercomfig(root / "x.vpk", "9.9.9", modules, {"fpscap": "400"}, {})
-        user = mastercomfig.UserConfig("lod=ultra // mine\n", {"lod": "ultra"}, None)
+        if with_comfig:
+            modules = {"lod": ("low", "high", "ultra"), "shadows": ("off", "on"), "fpscap": ("400", "unlimited"),
+                       "vsync": ("off", "on")}
+            comfig = mastercomfig.Mastercomfig(root / "x.vpk", "9.9.9", modules, {"fpscap": "400"}, {})
+            user = mastercomfig.UserConfig("lod=ultra // mine\n", {"lod": "ultra"}, None)
+        else:
+            comfig = None
+            user = mastercomfig.UserConfig("", {}, None)
         self.ctx = bench.Context(inst, comfig, user, steam.LaunchOptions("-novid", ("-novid",), {"MY": "1"}))
 
     def close(self):
@@ -78,8 +79,8 @@ class OverlayTest(unittest.TestCase):
         self.overlay = self.fixture.root / "overlay"
         self.header = demo.read_header(self.fixture.demo)
 
-    def build(self, spec):
-        bench.build_overlay(self.fixture.ctx, spec, self.overlay, self.header, *bench.window_ticks(self.header, spec))
+    def build(self, spec, ctx=None):
+        bench.build_overlay(ctx or self.fixture.ctx, spec, self.overlay, self.header, *bench.window_ticks(self.header, spec))
 
     def actions(self, name):
         blocks = vdf.loads((self.overlay / name).read_text())["demoactions"].values()
@@ -105,6 +106,33 @@ class OverlayTest(unittest.TestCase):
         self.assertEqual(second[-1][1], "disconnect; developer 0; echo TF2BENCH_DONE")
         for name in ("tf2bench_w1.dem", "tf2bench_p1.dem", "tf2bench_p2.dem"):
             self.assertEqual((self.overlay / name).read_bytes(), self.fixture.demo.read_bytes())
+
+    def test_vanilla_overlay_works_without_mastercomfig(self):
+        vanilla = Fixture(with_comfig=False)
+        self.addCleanup(vanilla.close)
+        overlay = vanilla.root / "vanilla_overlay"
+        spec = bench.BenchSpec(
+            vanilla.demo,
+            segments=(
+                bench.Segment(cvars={"r_occlusion": "0"}, passes=1),
+                bench.Segment(cvars={"r_occlusion": "1"}, passes=1),
+            ),
+            warmup_scale=0,
+        )
+        hdr = demo.read_header(vanilla.demo)
+        bench.build_overlay(vanilla.ctx, spec, overlay, hdr, *bench.window_ticks(hdr, spec))
+        self.assertFalse((overlay / "cfg/overrides/modules.cfg").exists())
+        self.assertFalse((overlay / "cfg/overrides/game_overrides.cfg").exists())
+        self.assertEqual((overlay / "cfg/tf2bench_run.cfg").read_text().splitlines(),
+                         ["echo TF2BENCH_BEGIN", "fps_max 0", "mat_vsync 0", "r_occlusion 0", "playdemo tf2bench_p1"])
+        self.assertEqual((overlay / "cfg/tf2bench_seg2.cfg").read_text().splitlines(),
+                         ["r_occlusion 1", "echo TF2BENCH_APPLY_2", "playdemo tf2bench_p2"])
+        # Explicit user fps_max cvar overrides the default forced fps_max 0.
+        overlay2 = vanilla.root / "vanilla_overlay2"
+        spec2 = bench.BenchSpec(vanilla.demo, segments=(bench.Segment(cvars={"fps_max": "300"}),), warmup_scale=0)
+        bench.build_overlay(vanilla.ctx, spec2, overlay2, hdr, *bench.window_ticks(hdr, spec2))
+        self.assertEqual((overlay2 / "cfg/tf2bench_run.cfg").read_text().splitlines(),
+                         ["echo TF2BENCH_BEGIN", "fps_max 300", "mat_vsync 0", "playdemo tf2bench_p1"])
 
     def test_user_game_overrides_are_kept(self):
         (self.fixture.ctx.inst.tf_dir / "cfg/overrides/game_overrides.cfg").write_text("r_drawviewmodel 1\n")
@@ -134,6 +162,12 @@ class OverlayTest(unittest.TestCase):
         with self.assertRaises(ConfigError) as caught:
             bench.preflight(ctx, bench.BenchSpec(self.fixture.demo, segments=mismatched))
         self.assertIn("same modules", str(caught.exception))
+
+        vanilla = Fixture(with_comfig=False)
+        self.addCleanup(vanilla.close)
+        with self.assertRaises(ConfigError) as caught_v:
+            bench.preflight(vanilla.ctx, bench.BenchSpec(vanilla.demo, segments=(bench.Segment({"lod": "low"}),)))
+        self.assertIn("mastercomfig", str(caught_v.exception))
 
 
 class LaunchPlanTest(unittest.TestCase):
@@ -266,178 +300,59 @@ class ProtocolTest(unittest.TestCase):
         payload = protocol.metric_object(bench.BenchResult(spec, [fake_launch([], ok=False, error="x")], "/tmp/out"))
         self.assertEqual(payload["metrics"], {})
 
-
-class RunnerTest(unittest.TestCase):
-    """The real runner and run log, with only the game launch replaced by the simulated world."""
-
-    def setUp(self):
-        self.fixture = Fixture()
-        self.addCleanup(self.fixture.close)
-        self.world = sim.World({"lod": ["low", "high", "ultra"], "shadows": ["off", "on"]},
-                               {"lod": [0.0, 0.0, 0.3], "shadows": [0.0, 0.2]}, launch_sd=1e-5, pass_sd=1e-5)
-        self.simulator = sim.Simulator(self.world)
-        self.fail_next = 0
-        metadata = {"forced": {"fpscap": "unlimited", "vsync": "off"}, "groups": {"visual": ["lod", "shadows"]},
-                    "pinned": {"modules": ["fpscap", "vsync"]}}
-        self.search = space.build(self.fixture.ctx.comfig, metadata=metadata)
-        self.template = bench.BenchSpec(self.fixture.demo, mute=True)
-
-    def launch(self, ctx, spec, session_dir, progress=None):
-        segment = spec.segments[0]
-        self.assertEqual(segment.overrides["fpscap"], "unlimited")
-        if self.fail_next:
-            self.fail_next -= 1
-            return fake_launch([], ok=False, error="the game exited")
-        config = {m: segment.overrides.get(m, "low" if m == "lod" else "off") for m in self.world.ladders}
-        from tf2bench.optimize import strategy
-        record = self.simulator.run(strategy.Planned("k", "s", config, segment.passes, ""))
-        return fake_launch([p["avg_fps"] for p in record.pass_metrics])
-
-    def run_to_end(self, directory, params):
-        header = runner.build_header(self.fixture.ctx, self.search, params, self.template)
-        log = RunLog.create(directory, header)
-        events = []
-        with mock.patch.object(bench, "run_launch", self.launch):
-            evaluation = runner.run(self.fixture.ctx, log, self.template, lambda kind, data: events.append((kind, data)))
-        return log, evaluation, events
-
-    def test_runs_to_a_recommendation_and_writes_a_report(self):
-        directory = self.fixture.root / "run"
-        self.fail_next = 1
-        log, evaluation, events = self.run_to_end(directory, {"mode": "optimize"})
-        result = evaluation.result
-        self.assertEqual(result["verdict"], "PASS")
-        self.assertEqual(result["recommended"], {"lod": "high", "shadows": "off"})
-        self.assertEqual(sum(1 for r in log.launches if not r.ok), 1)                 # the failed launch was repeated
-        self.assertTrue(any(kind == "decision" and data["type"] == "confirm" for kind, data in events))
-        reopened = RunLog.open(directory)                                             # everything is on disk
-        self.assertEqual(len(reopened.launches), len(log.launches))
-        self.assertEqual(len(reopened.decisions), len(log.decisions))
-        written = report.write(reopened, evaluation, "lod=ultra // mine\nbind f1 say\n")
-        text = (directory / report.REPORT_NAME).read_text()
-        self.assertIn("PASS", text)
-        self.assertIn("| lod | visual | ultra | **high** | low | ultra |", text)
-        config = (directory / report.CONFIG_NAME).read_text()
-        self.assertEqual(config.splitlines()[0], "bind f1 say")
-        self.assertEqual(mastercomfig.parse_assignments(config), {"lod": "high", "shadows": "off"})
-        self.assertEqual(len(written), 2)
-        target, backup = report.apply(directory, self.fixture.ctx.inst.tf_dir)
-        self.assertEqual(target.read_text(), config)
-        self.assertIsNone(backup)                                                     # there was no file to back up
-        target.write_text("old\n")
-        _, backup = report.apply(directory, self.fixture.ctx.inst.tf_dir)
-        self.assertEqual(backup.read_text(), "old\n")
-
-    def test_resume_continues_from_the_log(self):
-        directory = self.fixture.root / "run"
-        header = runner.build_header(self.fixture.ctx, self.search, {"mode": "screen"}, self.template)
-        log = RunLog.create(directory, header)
-        calls = 0
-
-        def interrupted(ctx, spec, session_dir, progress=None):
-            nonlocal calls
-            calls += 1
-            if calls > 7:
-                raise KeyboardInterrupt
-            return self.launch(ctx, spec, session_dir, progress)
-
-        with mock.patch.object(bench, "run_launch", interrupted), self.assertRaises(KeyboardInterrupt):
-            runner.run(self.fixture.ctx, log, self.template, lambda *_: None)
-        resumed = RunLog.open(directory)
-        self.assertEqual(len(resumed.launches), 7)
-        template = runner.template_from_header(resumed.header)
-        self.assertEqual((template.demo, template.mute, template.start_tick, template.end_tick),
-                         (self.fixture.demo, True, 200, 5000))
-        self.assertEqual(runner.check_resumable(self.fixture.ctx, resumed.header, template), [])
-        with mock.patch.object(bench, "run_launch", self.launch):
-            evaluation = runner.run(self.fixture.ctx, resumed, template, lambda *_: None)
-        self.assertEqual(evaluation.result["recommended"], {"lod": "low", "shadows": "off"})   # screen mode: ultra costs
-        with self.assertRaises(ConfigError):
-            RunLog.create(directory, header)
-
-    def test_repeated_failures_stop_the_invocation_but_not_the_run(self):
-        from tf2bench.errors import MeasurementError
-        directory = self.fixture.root / "run"
-        log = RunLog.create(directory, runner.build_header(self.fixture.ctx, self.search, {"mode": "screen"}, self.template))
-        self.fail_next = 3
-        with mock.patch.object(bench, "run_launch", self.launch), self.assertRaises(MeasurementError) as caught:
-            runner.run(self.fixture.ctx, log, self.template, lambda *_: None)
-        self.assertIn("--resume", str(caught.exception))
-        resumed = RunLog.open(directory)
-        self.assertEqual([r.ok for r in resumed.launches], [False, False, False])
-        with mock.patch.object(bench, "run_launch", self.launch):
-            evaluation = runner.run(self.fixture.ctx, resumed, self.template, lambda *_: None)
-        self.assertTrue(evaluation.finished)                                          # earlier failures do not block it
-
-    def test_relative_run_directories_become_absolute(self):
-        import os
-        directory = self.fixture.root / "relative-run"
-        previous = os.getcwd()
-        os.chdir(self.fixture.root)
-        try:
-            created = RunLog.create(Path("relative-run"), {"params": {}})
-            self.assertTrue(created.directory.is_absolute())
-            self.assertTrue(RunLog.open(Path("relative-run")).directory.is_absolute())
-        finally:
-            os.chdir(previous)
-        self.assertTrue(directory.is_dir())
-
-    def test_a_changed_machine_blocks_resuming(self):
-        header = runner.build_header(self.fixture.ctx, self.search, {}, self.template)
-        header["game_build"] = "older"
-        with self.assertRaises(ConfigError):
-            runner.check_resumable(self.fixture.ctx, header, self.template)
-        self.assertEqual(len(runner.check_resumable(self.fixture.ctx, header, self.template, force=True)), 1)
-        opts_header = runner.build_header(self.fixture.ctx, self.search, {}, self.template)
-        opts_header["bench"]["launch_options"] = "SDL_VIDEODRIVER=wayland %command% -vulkan"
-        with self.assertRaises(ConfigError) as caught:
-            runner.check_resumable(self.fixture.ctx, opts_header, self.template)
-        self.assertIn("launch options", str(caught.exception))
-
-    def test_estimate_is_plausible(self):
-        full = runner.estimate(self.search, {"mode": "optimize"}, self.template)
-        quick = runner.estimate(self.search, {"mode": "screen"}, self.template)
-        self.assertGreater(full["launches"], quick["launches"])
-        self.assertGreater(full["hours"], 0.5)
+    def test_vanilla_context_serializes_mastercomfig_none(self):
+        vanilla = Fixture(with_comfig=False)
+        self.addCleanup(vanilla.close)
+        spec = bench.BenchSpec(vanilla.demo)
+        payload = protocol.metric_object(bench.BenchResult(spec, [fake_launch([400.0])], "/tmp/out"), vanilla.ctx)
+        self.assertEqual(payload["details"]["game_build"], "123")
+        self.assertIsNone(payload["details"]["mastercomfig"])
 
 
-class ReportTest(unittest.TestCase):
-    def test_recommended_config_keeps_everything_that_is_not_searched(self):
-        text = "lighting=ultra\n// my notes\nlod=ultra\nfpscap=1000\n\n"
-        out = report.recommended_modules_cfg(text, {"lod": "high", "shadows": "low"}, ["shadows", "lod"])
-        lines = out.splitlines()
-        self.assertEqual(lines[:3], ["lighting=ultra", "// my notes", "fpscap=1000"])
-        self.assertTrue(lines[3].startswith("// --- chosen by tf2bench"))
-        self.assertEqual(lines[4:], ["shadows=low", "lod=high"])
-        again = report.recommended_modules_cfg(out, {"lod": "medium", "shadows": "off"}, ["shadows", "lod"])
-        self.assertEqual(sum(1 for line in again.splitlines() if "chosen by tf2bench" in line), 1)
+class CompareTest(unittest.TestCase):
+    def test_compare_benchmarks_runs_paired_and_formats_table(self):
+        fixture = Fixture()
+        self.addCleanup(fixture.close)
+        base_spec = bench.BenchSpec(fixture.demo, segments=(bench.Segment(cvars={"r_occlusion": "1"}, passes=2, label="baseline"),))
+        cand_spec = bench.BenchSpec(fixture.demo, segments=(bench.Segment(cvars={"r_occlusion": "0"}, passes=2, label="candidate"),))
+        out_dir = fixture.root / "cmp"
 
-    def test_apply_needs_a_finished_run(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            with self.assertRaises(ConfigError):
-                report.apply(Path(tmp), Path(tmp))
+        def fake_run(_ctx, spec, _session_dir, _progress=None):
+            fps = 440.0 if spec.segments[0].cvars.get("r_occlusion") == "0" else 400.0
+            return fake_launch([fps, fps])
+
+        with mock.patch.object(bench, "preflight"), mock.patch.object(bench, "run_launch", side_effect=fake_run):
+            payload = bench.compare_benchmarks(fixture.ctx, base_spec, cand_spec, out_dir, pairs=3, seed=2)
+
+        self.assertTrue((out_dir / "compare.json").is_file())
+        self.assertEqual(payload["pairs"], 3)
+        self.assertAlmostEqual(payload["paired_delta"]["avg_fps"]["pct"], 10.0, places=4)
+        table = bench.format_compare_table(payload)
+        self.assertIn("Compare (3 paired launch(es), 2 pass(es) each)", table)
+        self.assertIn("+10.00%", table)
+        self.assertIn("GPU load %", table)
 
 
 class CliTest(unittest.TestCase):
-    def test_builtin_profiles_load_and_unknown_options_are_errors(self):
-        self.assertEqual(cli.load_profile("optimize")["search"]["mode"], "optimize")
-        self.assertEqual(cli.load_profile("screen")["search"]["mode"], "screen")
-        with self.assertRaises(ConfigError):
-            cli.load_profile("no-such-profile")
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "p.toml"
-            path.write_text("[search]\ntolerence = 0.01\n")
-            with self.assertRaises(ConfigError) as caught:
-                cli.load_profile(str(path))
-            self.assertIn("tolerence", str(caught.exception))
-
     def test_argument_parsing(self):
-        args = cli.build_parser().parse_args(["run", "--set", "lod=low", "--set", "shadows=off", "--passes", "3", "--json"])
+        parser = cli.build_parser()
+        args = parser.parse_args(["run", "--set", "lod=low", "--set", "shadows=off", "--passes", "3", "--json"])
         self.assertEqual((args.set, args.passes, args.json, args.launches), (["lod=low", "shadows=off"], 3, True, 1))
         self.assertEqual(cli.parse_pairs(args.set, "--set"), {"lod": "low", "shadows": "off"})
         with self.assertRaises(ConfigError):
             cli.parse_pairs(["nonsense"], "--set")
-        self.assertEqual(cli.build_parser().parse_args(["optimize", "-c", "screen", "--only", "lod"]).profile, "screen")
+
+        cmp_args = parser.parse_args([
+            "compare", "--pairs", "3", "--base-launch-options", "-vulkan -novid",
+            "--launch-options", "-vulkan -novid -particles 1", "--game-dir", "auto",
+            "--client-trace", "--perf", "--vprof",
+        ])
+        self.assertEqual(cmp_args.base_launch_options, "-vulkan -novid")
+        self.assertEqual(cmp_args.launch_options, "-vulkan -novid -particles 1")
+        self.assertEqual(cmp_args.game_dir, "auto")
+        self.assertTrue(cmp_args.client_trace and cmp_args.perf and cmp_args.vprof)
+
+        self.assertEqual(parser.parse_args(["modules"]).command, "modules")
 
     def test_marker_tokens_used_by_the_overlay_are_what_the_tail_parses(self):
         self.assertEqual(markers.token("LEVELS", 2), "TF2BENCH_LEVELS_2")

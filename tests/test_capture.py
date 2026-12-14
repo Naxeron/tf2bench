@@ -253,6 +253,22 @@ class WindowMetricsTest(unittest.TestCase):
         self.assertIsNone(stats.summarize([5.0])["stdev"])
         self.assertEqual(stats.summarize([])["n"], 0)
 
+    def test_student_t_and_paired_statistics(self):
+        for p, df, expected in ((0.975, 10, 2.228139), (0.99, 4, 3.746947), (0.95, 1, 6.313752),
+                                (0.99, 30, 2.457262), (0.5, 3, 0.0), (0.025, 10, -2.228139)):
+            self.assertAlmostEqual(stats.t_ppf(p, df), expected, places=3)
+        self.assertAlmostEqual(stats.t_cdf(2.228139, 10) + stats.t_sf(2.228139, 10), 1.0, places=12)
+
+        r = stats.paired_ratio([400.0, 410.0, 390.0], [440.0, 451.0, 429.0])
+        self.assertEqual(r["n"], 3)
+        self.assertAlmostEqual(r["pct"], 10.0, places=4)
+        self.assertAlmostEqual(r["se_pct"], 0.0, places=4)
+
+        d = stats.paired_delta([10.0, 10.2, 9.8], [8.0, 8.1, 7.9])
+        self.assertEqual(d["n"], 3)
+        self.assertAlmostEqual(d["delta_s"], -2.0, places=4)
+        self.assertLess(d["ci95_high_s"], -1.5)
+
 
 class GuardTest(unittest.TestCase):
     def setUp(self):
