@@ -398,7 +398,7 @@ def run_load_launch(ctx: bench.Context, spec: LoadSpec, session_dir: Path,
     console_path.unlink(missing_ok=True)
     timelog_path = ctx.inst.game_root / "timestamped.log"
     guarded = guard.guarded_files(ctx.inst.tf_dir)
-    if game_dir is not None and game_dir != ctx.inst.tf_dir:
+    if game_dir is not None and game_dir.resolve() != ctx.inst.tf_dir.resolve():
         guarded.extend(guard.guarded_files(game_dir))
     if spec.profile:
         guarded.append(timelog_path)
@@ -426,6 +426,7 @@ def run_load_launch(ctx: bench.Context, spec: LoadSpec, session_dir: Path,
     quiet_limit = max(spec.startup_timeout, LOAD_TIMEOUT_PER_DEMO)
 
     with bench._CleanupShield() as shield, guard.Guard(guarded, temp_dirs=temp_custom_dirs):
+        guard.sync_game_dir_configs(ctx.inst.tf_dir, game_dir)
         if spec.profile:
             timelog_path.unlink(missing_ok=True)
         game = launch.GameProcess(plan, ctx.inst, session_dir / "game.stdout", stderr_path)

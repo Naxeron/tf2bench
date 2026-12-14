@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from tf2bench import bench, cli, client_trace, demo, launch, mastercomfig, steam, timelog, vdf
+from tf2bench import bench, cli, client_trace, demo, guard, launch, mastercomfig, steam, timelog, vdf
 from tf2bench.errors import ConfigError
 
 SAMPLE_FRAMES_CSV = """frame,demo_tick,t_start_ns,t_end_ns,view_render_us,render_start_us,sim_ents_us,threaded_bones_us,tempents_us,particles_sim_us,draw_world_us,draw_opaque_us,draw_translucent_us,draw_hud_us,net_update_us,setup_bones_us,setup_bones_calls,draw_model_us,draw_model_calls
@@ -189,6 +189,32 @@ class GameDirAndOverlayTest(unittest.TestCase):
         lt_args = parser.parse_args(["loadtime", "run", "--game-dir", "auto", "--profile", "--startup-only"])
         self.assertEqual(lt_args.game_dir, "auto")
         self.assertTrue(lt_args.profile)
+
+    def test_sync_game_dir_configs_mirrors_and_restores_under_guard(self):
+        tf_dir = self.ctx.inst.tf_dir
+        (tf_dir / "cfg/config.cfg").write_text('cl_hud_minmode "1"\nviewmodel_fov_demo "0"\n')
+        (tf_dir / "videoconfig_linux.cfg").write_text('"mat_trilinear" "0"\n')
+        # Pre-seed a stale shadow video.txt that does not exist in live tf_dir
+        (self.game_dir / "cfg").mkdir(parents=True, exist_ok=True)
+        stale_video = self.game_dir / "cfg/video.txt"
+        stale_video.write_text('"stale" "1"\n')
+
+        state_dir = self.root / "guard_state"
+        guarded = guard.guarded_files(tf_dir) + guard.guarded_files(self.game_dir)
+        with guard.Guard(guarded, directory=state_dir):
+            synced = guard.sync_game_dir_configs(tf_dir, self.game_dir)
+            self.assertEqual(len(synced), 2)
+            self.assertEqual((self.game_dir / "cfg/config.cfg").read_text(), 'cl_hud_minmode "1"\nviewmodel_fov_demo "0"\n')
+            self.assertEqual((self.game_dir / "videoconfig_linux.cfg").read_text(), '"mat_trilinear" "0"\n')
+            self.assertFalse(stale_video.exists())
+
+        # On exit, Guard removes copied files that didn't exist before and restores pre-existing ones
+        self.assertFalse((self.game_dir / "cfg/config.cfg").exists())
+        self.assertFalse((self.game_dir / "videoconfig_linux.cfg").exists())
+        self.assertEqual(stale_video.read_text(), '"stale" "1"\n')
+        # No-op when game_dir is None or equals tf_dir
+        self.assertEqual(guard.sync_game_dir_configs(tf_dir, None), [])
+        self.assertEqual(guard.sync_game_dir_configs(tf_dir, tf_dir), [])
 
 
 if __name__ == "__main__":

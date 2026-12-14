@@ -30,10 +30,41 @@ def state_dir() -> Path:
     return Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state")) / "tf2bench"
 
 
+_GUARDED_RELPATHS: tuple[Path, ...] = (
+    Path("cfg") / "config.cfg",
+    Path("videoconfig_linux.cfg"),
+    Path("cfg") / "video.txt",
+    Path("videoconfig.cfg"),
+)
+
+
 def guarded_files(tf_dir: Path) -> list[Path]:
     """Files a launch may rewrite. Listed even when absent, so files the game creates are removed again."""
-    return [tf_dir / "cfg" / "config.cfg", tf_dir / "videoconfig_linux.cfg", tf_dir / "cfg" / "video.txt",
-            tf_dir / "videoconfig.cfg"]
+    return [tf_dir / rel for rel in _GUARDED_RELPATHS]
+
+
+def sync_game_dir_configs(tf_dir: Path, game_dir: Path | None) -> list[Path]:
+    """Mirror live ``tf_dir`` user/video configs into an alternate ``-game`` directory.
+
+    Call inside a ``Guard`` that already tracks ``guarded_files(game_dir)`` so copied or
+    removed files are cleanly restored when the launch exits or crashes. Without this, Source
+    reads/writes a fresh default ``config.cfg`` under ``game_dir``'s ``default_write_path``,
+    silently dropping ``cl_hud_minmode``, ``viewmodel_fov_demo``, ``hud_fastswitch``,
+    ``hud_freezecamhide``, ``tf_use_match_hud``, and video settings.
+    """
+    if game_dir is None or game_dir.resolve() == tf_dir.resolve():
+        return []
+    synced: list[Path] = []
+    for rel in _GUARDED_RELPATHS:
+        src = tf_dir / rel
+        dst = game_dir / rel
+        if src.is_file():
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+            synced.append(dst)
+        elif dst.is_file():
+            dst.unlink(missing_ok=True)
+    return synced
 
 
 def _digest(path: Path) -> str | None:

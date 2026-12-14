@@ -593,7 +593,7 @@ def run_launch(ctx: Context, spec: BenchSpec, session_dir: Path, progress: Progr
     quiet_limit = max(spec.startup_timeout, pass_seconds + 2 * LOAD_SECONDS)
 
     guarded = guard.guarded_files(ctx.inst.tf_dir)
-    if game_dir is not None and game_dir != ctx.inst.tf_dir:
+    if game_dir is not None and game_dir.resolve() != ctx.inst.tf_dir.resolve():
         guarded.extend(guard.guarded_files(game_dir))
 
     active_perf: tuple[int, subprocess.Popen] | None = None
@@ -613,6 +613,7 @@ def run_launch(ctx: Context, spec: BenchSpec, session_dir: Path, progress: Progr
                 proc.wait(timeout=3.0)
 
     with _CleanupShield() as shield, guard.Guard(guarded, temp_dirs=temp_custom_dirs):
+        guard.sync_game_dir_configs(ctx.inst.tf_dir, game_dir)
         game = launch.GameProcess(plan, ctx.inst, session_dir / "game.stdout", session_dir / "game.stderr")
         notify("launched", {"session": str(session_dir)})
         try:
