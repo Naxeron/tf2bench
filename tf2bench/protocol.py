@@ -1,4 +1,4 @@
-"""Machine-readable results in the metric protocol schedbench's ``json`` parser reads.
+"""Machine-readable JSON metric output for scripts and external benchmark harnesses.
 
 One JSON object on stdout::
 

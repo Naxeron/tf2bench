@@ -6,7 +6,7 @@ it ourselves, rather than asking Steam to, makes the game a real child: it inher
 affinity and environment, and tf2bench can watch it and take it down.
 
 The game stays in tf2bench's own process group on purpose. A supervisor that signals that
-group (schedbench does, a terminal's Ctrl-C does) then reaches the game as well.
+group (a benchmark harness or a terminal's Ctrl-C) then reaches the game as well.
 """
 
 from __future__ import annotations

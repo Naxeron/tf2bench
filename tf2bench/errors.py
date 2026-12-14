@@ -1,6 +1,6 @@
 """Exception types, each carrying the process exit code it maps to.
 
-Exit codes follow schedbench: 0 success, 1 a measurement failed, 2 the request or the
+Exit codes: 0 success, 1 a measurement failed, 2 the request or the
 environment is invalid (nothing was measured), 130 interrupted.
 """
 

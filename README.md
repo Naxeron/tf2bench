@@ -108,13 +108,13 @@ For steady results, close browsers, chat clients, and background CPU/GPU workloa
 
 ## Use it from other tools
 
-`tf2bench run --json` and `tf2bench loadtime run --json` print one JSON object on stdout in the metric protocol that [schedbench](https://github.com/Naxeron/schedbench) reads. See [docs/integration.md](docs/integration.md) for the JSON contracts, a schedbench workload example, and the Python API.
+`tf2bench run --json` and `tf2bench loadtime run --json` print one machine-readable JSON metric object on stdout (and progress on stderr) for scripting and external harnesses. See [docs/integration.md](docs/integration.md) for the JSON contracts, harness notes, and the Python API.
 
 ## Documentation
 
 - [docs/configuration.md](docs/configuration.md): commands, flags, artifacts, and environment variables
 - [docs/methodology.md](docs/methodology.md): measurement pipeline, A/B statistics, profiling modes, and limits
-- [docs/integration.md](docs/integration.md): JSON contracts, schedbench integration, and Python API
+- [docs/integration.md](docs/integration.md): JSON contracts, harness integration, and Python API
 
 ## Development
 

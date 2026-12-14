@@ -40,7 +40,7 @@ Run commands as `python3 -m tf2bench <command>` from the checkout, or as `tf2ben
 | `--game-dir PATH` | | Alternate `-game` directory (must be named `tf` with `gameinfo.txt` and `bin/linux64/client.so`), or `auto` to locate a built [`tf2bench-prof`](https://github.com/Naxeron/source-sdk-2013/tree/tf2bench-prof) target. Live `tf/` configs are mirrored into it inside the file guard. |
 | `--client-trace` | off | Capture per-frame stage, HUD, particle, model, and entity CSV traces from the instrumented [`source-sdk-2013` (`tf2bench-prof`)](https://github.com/Naxeron/source-sdk-2013/tree/tf2bench-prof) `client.so` and correlate MangoHud spikes (implies `--game-dir auto`). Individual breakdown CSVs can be toggled with `--cvar tf2bench_trace_{hud,particles,models,entities}=0`. |
 | `--perf` | off | Record Linux `perf record -e cycles:u -F 997 -g` samples during each measured pass window. |
-| `--json` | off | Print only the schedbench-compatible metric object on stdout ([integration.md](integration.md)). |
+| `--json` | off | Print only the JSON metric object on stdout ([integration.md](integration.md)). |
 | `--out DIR` | `results/run-<time>` | Output directory for run artifacts. |
 
 For FPS benchmarks (`run`, `profile`, `compare`), FPS caps and VSync are forced off (`fpscap=unlimited` / `vsync=off` when mastercomfig is installed; `fps_max 0` / `mat_vsync 0` on vanilla TF2, overridable via `--cvar`). Steam launch options are read from `localconfig.vdf` for the most recently used account; wrappers before `%command%` (such as `gamemoderun`) are not run, while `VAR=VAL` assignments before `%command%` are applied.

@@ -275,7 +275,7 @@ def fake_launch(fps_values, ok=True, error=None, warnings=()):
 
 
 class ProtocolTest(unittest.TestCase):
-    def test_object_follows_the_schedbench_metric_protocol(self):
+    def test_object_follows_the_json_metric_protocol(self):
         spec = bench.BenchSpec(Path("demo.dem"), segments=(bench.Segment({"lod": "low"}, passes=2),))
         result = bench.BenchResult(spec, [fake_launch([400.0, 396.0]), fake_launch([], ok=False, error="boom"),
                                           fake_launch([390.0, 394.0], warnings=["w"])], "/tmp/out")

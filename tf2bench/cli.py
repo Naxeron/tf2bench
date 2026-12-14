@@ -765,7 +765,7 @@ def build_parser() -> argparse.ArgumentParser:
     lt_run.add_argument("--game-dir", metavar="PATH",
                         help="custom -game directory (e.g. instrumented client.so profiling target, or 'auto')")
     lt_run.add_argument("--top", type=int, default=10, help="top single-step startup gaps to print with --profile")
-    lt_run.add_argument("--json", action="store_true", help="print schedbench-compatible JSON on stdout")
+    lt_run.add_argument("--json", action="store_true", help="print only the metric object on stdout")
     lt_run.add_argument("--out", help="directory for artifacts (default: results/loadtime-<time>)")
     lt_run.set_defaults(func=cmd_loadtime_run)
 

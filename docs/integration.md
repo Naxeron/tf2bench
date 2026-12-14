@@ -52,26 +52,13 @@ Each metric is the mean over launches of that launch's mean over measured passes
 
 `loadtime run --json` uses the same `{metrics, details}` envelope with `"unit": "s"` and `"direction": "lower"` for startup and load-time metrics (`container_s`, `startup_exec_s`, `menu_settle_s`, `startup_total_s`, `cold_load_s`, `warm_reload_s`, `cross_map_load_s`, etc.).
 
-## schedbench
+## Running from scripts and harnesses
 
-The `run --json` and `loadtime run --json` objects match [schedbench](https://github.com/Naxeron/schedbench)'s `json` metric protocol directly:
+Notes when driving `tf2bench` from a wrapper script, scheduler comparison harness, or CI job:
 
-```toml
-[[workloads]]
-name = "tf2-sbmrk24"
-kind = "command"
-command = ["/absolute/path/to/python3", "-m", "tf2bench", "run", "--json", "--mute",
-           "--passes", "2", "--demo", "/absolute/path/to/sbmrk24.dem", "--out", "{work_dir}/tf2bench"]
-parser = "json"
-timeout = 900.0
-optional = true
-```
-
-Notes for scheduler comparisons:
-
-- One invocation is one game launch (~20 s startup, ~20 s warm-up, and ~82 s per measured pass for `sbmrk24.dem`). Keep `timeout` well above that.
-- schedbench sets CPU affinity before running the command; tf2bench preserves it (including inside Flatpak Steam's Sniper subsandbox via `taskset`). Steam itself is unaffected.
-- Frame-time lows (`low_1pct_fps`, `frametime_p99_ms`) are most sensitive to scheduling and noisier than `avg_fps`; use enough repetitions.
+- One invocation is one game launch (~20 s startup, ~20 s warm-up, and ~82 s per measured pass for `sbmrk24.dem`). Set command timeouts well above that.
+- If the caller restricts CPU affinity (e.g. `taskset -c 0-7 python3 -m tf2bench run --json ...`), tf2bench preserves it into the game process (including inside Flatpak Steam's Sniper subsandbox). Steam itself is unaffected.
+- Frame-time lows (`low_1pct_fps`, `frametime_p99_ms`) are most sensitive to CPU/scheduler/interrupt jitter and noisier than `avg_fps`; use enough repetitions.
 - Steam must already be running under the same user, and TF2 must not be running.
 
 ## Python API

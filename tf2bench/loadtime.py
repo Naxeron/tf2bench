@@ -720,7 +720,7 @@ def format_compare_table(payload: dict) -> str:
 
 
 def metric_object(result: LoadBenchResult, ctx: bench.Context | None = None) -> dict:
-    """Build a schedbench-compatible JSON metric object for a load-time benchmark."""
+    """Build a machine-readable JSON metric object for a load-time benchmark."""
     from . import __version__
 
     metrics: dict[str, dict] = {}
