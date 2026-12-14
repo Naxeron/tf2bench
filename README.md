@@ -72,6 +72,30 @@ python3 -m tf2bench loadtime diff results/base results/cand                 # ph
 
 `loadtime` does not require MangoHud and stops each demo at tick 20 (~0.3 s). With `--profile`, `-profile` captures Source's `timestamped.log` into the run directory and restores the game folder via the file guard.
 
+### Instrumented `client.so` profiling (`source-sdk-2013` fork)
+
+For deeper profiling beyond stock Source VPROF, tf2bench integrates with the [`tf2bench-prof` branch of `Naxeron/source-sdk-2013`](https://github.com/Naxeron/source-sdk-2013/tree/tf2bench-prof), an instrumented TF2 `client.so` build with zero overhead when tracing is inactive. It unlocks:
+
+- **Per-frame client stage breakdown (`--client-trace`)** — 23 main-thread stages (`View_Render`, `OnRenderStart`, `InterpolateServerEntities`, `SimulateEntities`, `ClientThinks`, `ParticleMgr::Simulate`, `BuildWorldLists`, `BuildRenderableLists`, `DrawWorld`, `DrawOpaqueRenderables`, `VGui_DrawHud`, `NetUpdate`, `SetupBones`, `DrawModel`, etc.) on `CLOCK_MONOTONIC` tagged with exact `demo_tick`.
+- **MangoHud frame-spike correlation** — matches MangoHud's slowest presented frames (1% / 0.1% lows, `max_ms`) back to the exact `demo_tick` and client subsystem that caused them, separating client CPU spikes from engine/GPU stalls.
+- **Subsystem attribution** — per-HUD-panel self paint cost (`Panel::PaintTraverse`), per-particle-effect update/simulate cost, per-model `SetupBones` (including rebuild counts and bone masks) + `DrawModel` cost, and per-entity-class `ClientThink` / `Simulate` / `OnDataChanged` cost (toggleable via `--cvar tf2bench_trace_{hud,particles,models,entities}=0`).
+- **Granular client startup & map-load phases (`loadtime --game-dir auto --profile`)** — emits `TF2BENCH_CLIENT:` `COM_TimestampedLog` markers inside `ClientDLL_Init`, `PostInit`, `LevelInitPreEntity`, and `LevelInitPostEntity` (`ParticleMgr`, `VGui_Startup`, `gHUD`, `IGameSystems`, `ReloadPCFs`, `MapPCFs`, `ItemSchema`), automatically parsed and diffed by `loadtime`.
+
+To build it alongside this checkout (requires `bwrap`; downloads the SteamRT sniper SDK sysroot on first run):
+
+```sh
+git clone -b tf2bench-prof https://github.com/Naxeron/source-sdk-2013.git ../source-sdk-2013
+../source-sdk-2013/src/build_tf2bench_prof.sh
+```
+
+`tf2bench` auto-discovers `../source-sdk-2013/game/tf2bench_prof/tf` (or set `TF2BENCH_PROF_GAME_DIR` / pass `--game-dir PATH`), and `tf2bench doctor` confirms when it is detected:
+
+```sh
+python3 -m tf2bench profile --client-trace --no-vprof --mute
+python3 -m tf2bench compare --pairs 2 --client-trace --mute --mod /path/to/mod
+python3 -m tf2bench loadtime run --demo swift.dem --game-dir auto --profile --mute
+```
+
 For steady results, close browsers, chat clients, and background CPU/GPU workloads, and leave the machine alone while benchmarks run.
 
 ## What it does to your files

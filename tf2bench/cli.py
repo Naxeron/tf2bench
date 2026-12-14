@@ -51,7 +51,8 @@ def resolve_game_dir(raw: str | None, *, require_prof: bool = False) -> Path | N
             if found is None:
                 raise ConfigError(
                     "Could not auto-locate instrumented profiling mod dir (tf2bench_prof/tf). "
-                    "Set TF2BENCH_PROF_GAME_DIR or pass --game-dir PATH."
+                    "Build https://github.com/Naxeron/source-sdk-2013 (branch tf2bench-prof), "
+                    "set TF2BENCH_PROF_GAME_DIR, or pass --game-dir PATH."
                 )
             return found
         return Path(raw).expanduser().resolve()
@@ -60,7 +61,8 @@ def resolve_game_dir(raw: str | None, *, require_prof: bool = False) -> Path | N
         if found is None:
             raise ConfigError(
                 "--client-trace needs the instrumented client.so profiling mod dir. "
-                "Set TF2BENCH_PROF_GAME_DIR or pass --game-dir PATH."
+                "Build https://github.com/Naxeron/source-sdk-2013 (branch tf2bench-prof), "
+                "set TF2BENCH_PROF_GAME_DIR, or pass --game-dir PATH."
             )
         return found
     return None

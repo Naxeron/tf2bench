@@ -37,8 +37,8 @@ Run commands as `python3 -m tf2bench <command>` from the checkout, or as `tf2ben
 | `--extra-args "..."` | | Extra game arguments appended to the command line (use `--extra-args=-flag` for leading dashes). |
 | `--env NAME=VALUE` | | Environment variable for the game process; repeatable. |
 | `--vprof` | off | Capture Source engine `vprof` CPU breakdown (`vprof_pN.txt` / `vprof_pN.json`). Adds slight overhead; leave off for clean FPS runs. |
-| `--game-dir PATH` | | Alternate `-game` directory (must be named `tf` with `gameinfo.txt` and `bin/linux64/client.so`), or `auto`. Live `tf/` configs are mirrored into it inside the file guard. |
-| `--client-trace` | off | Capture per-frame stage, HUD, particle, model, and entity CSV traces from an instrumented `client.so` and correlate MangoHud spikes (implies `--game-dir auto`). |
+| `--game-dir PATH` | | Alternate `-game` directory (must be named `tf` with `gameinfo.txt` and `bin/linux64/client.so`), or `auto` to locate a built [`tf2bench-prof`](https://github.com/Naxeron/source-sdk-2013/tree/tf2bench-prof) target. Live `tf/` configs are mirrored into it inside the file guard. |
+| `--client-trace` | off | Capture per-frame stage, HUD, particle, model, and entity CSV traces from the instrumented [`source-sdk-2013` (`tf2bench-prof`)](https://github.com/Naxeron/source-sdk-2013/tree/tf2bench-prof) `client.so` and correlate MangoHud spikes (implies `--game-dir auto`). Individual breakdown CSVs can be toggled with `--cvar tf2bench_trace_{hud,particles,models,entities}=0`. |
 | `--perf` | off | Record Linux `perf record -e cycles:u -F 997 -g` samples during each measured pass window. |
 | `--json` | off | Print only the schedbench-compatible metric object on stdout ([integration.md](integration.md)). |
 | `--out DIR` | `results/run-<time>` | Output directory for run artifacts. |
@@ -129,4 +129,4 @@ Accepts the same load options as `loadtime run` plus `--pairs`, `--seed`, `--bas
 | `TF2BENCH_STEAM_ROOT` | Steam folder (the one containing `steamapps/`) when auto-detection does not pick the desired install. |
 | `TF2BENCH_DEMO` | Default demo path when `--demo` is omitted. |
 | `TF2BENCH_STATE_DIR` | Directory for the file-guard journal (default `$XDG_STATE_HOME/tf2bench` or `~/.local/state/tf2bench`). |
-| `TF2BENCH_PROF_GAME_DIR` | Path to the instrumented `tf2bench_prof/tf` directory used by `--game-dir auto` and `--client-trace`. |
+| `TF2BENCH_PROF_GAME_DIR` | Path to the instrumented `tf2bench_prof/tf` directory built from [`Naxeron/source-sdk-2013` (`tf2bench-prof`)](https://github.com/Naxeron/source-sdk-2013/tree/tf2bench-prof), used by `--game-dir auto` and `--client-trace`. |
