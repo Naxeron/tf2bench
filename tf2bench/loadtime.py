@@ -24,6 +24,7 @@ import os
 import random
 import re
 import shutil
+import tempfile
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -93,6 +94,7 @@ class LoadSpec:
     extra_env: dict[str, str] = field(default_factory=dict)
     startup_timeout: float = 150.0
     menu_wait_frames: int | None = None
+    game_dir: Path | None = None     # optional custom -game dir (e.g. instrumented client.so profiling target)
 
 
 @dataclass
@@ -284,6 +286,7 @@ def preflight_load(ctx: bench.Context, spec: LoadSpec) -> list[LoadPlanItem]:
         resolved = Path(mod).expanduser()
         if not (resolved.is_dir() or (resolved.is_file() and resolved.suffix.lower() == ".vpk")):
             raise ConfigError(f"Mod path must be an existing directory or .vpk file: {mod}")
+    bench.validate_game_dir(spec.game_dir)
     ctx.comfig.validate(spec.overrides)
     if not steam.steam_running(ctx.inst.steam_root):
         raise ConfigError("Steam is not running. Start Steam and log in, then try again.")
@@ -348,10 +351,16 @@ def run_load_launch(ctx: bench.Context, spec: LoadSpec, session_dir: Path,
     session_dir = Path(session_dir).resolve()
     items = preflight_load(ctx, spec)
 
+    game_dir = bench.validate_game_dir(spec.game_dir)
     session_dir.mkdir(parents=True, exist_ok=True)
     control_name = f"tf2bench-load-{os.getpid()}-{int(time.time() * 1000) % 100000000}"
     fp_home = ctx.inst.flatpak_home
-    work_dir = (fp_home / ".cache" / "tf2bench" / control_name) if fp_home is not None else session_dir
+    if fp_home is not None:
+        work_dir = fp_home / ".cache" / "tf2bench" / control_name
+    elif game_dir is not None and not steam.IS_WINDOWS:
+        work_dir = Path(tempfile.mkdtemp(prefix="tf2bl-"))
+    else:
+        work_dir = session_dir
     work_dir.mkdir(parents=True, exist_ok=True)
     overlay = work_dir / launch.OVERLAY_MARK
     if overlay.exists():
@@ -375,7 +384,7 @@ def run_load_launch(ctx: bench.Context, spec: LoadSpec, session_dir: Path,
             ctx.inst, overlay=overlay, session_dir=work_dir, user_args=user_args,
             console_log=bench.CONSOLE_LOG, exec_cfg=LOAD_CFG, extra_args=extra_args,
             extra_env={**user_env, **silence, **spec.extra_env},
-            extra_search_paths=extra_search_paths,
+            extra_search_paths=extra_search_paths, game_dir=game_dir,
         )
     except BaseException:
         for temp_dir in temp_custom_dirs:
@@ -384,10 +393,13 @@ def run_load_launch(ctx: bench.Context, spec: LoadSpec, session_dir: Path,
             shutil.rmtree(work_dir, ignore_errors=True)
         raise
 
-    console_path = ctx.inst.tf_dir / bench.CONSOLE_LOG
+    console_root = game_dir if game_dir is not None else ctx.inst.tf_dir
+    console_path = console_root / bench.CONSOLE_LOG
     console_path.unlink(missing_ok=True)
     timelog_path = ctx.inst.game_root / "timestamped.log"
     guarded = guard.guarded_files(ctx.inst.tf_dir)
+    if game_dir is not None and game_dir != ctx.inst.tf_dir:
+        guarded.extend(guard.guarded_files(game_dir))
     if spec.profile:
         guarded.append(timelog_path)
 

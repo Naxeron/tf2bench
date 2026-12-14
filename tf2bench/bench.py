@@ -18,6 +18,8 @@ import json
 import os
 import shutil
 import signal
+import subprocess
+import tempfile
 import threading
 import time
 from bisect import bisect_left
@@ -25,7 +27,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Callable
 
-from . import demo as demo_files
+from . import client_trace, demo as demo_files
 from . import guard, launch, mastercomfig, stats, steam, vpk, vprof
 from .capture import mangohud, markers
 from .errors import ConfigError, MeasurementError, Tf2benchError
@@ -70,6 +72,9 @@ class BenchSpec:
     startup_timeout: float = 150.0
     mods: tuple[Path, ...] = ()      # mod directories or .vpk files mounted ahead of tf/custom and base VPKs
     vprof: bool = False              # capture Source VPROF CPU breakdown during measured passes
+    game_dir: Path | None = None     # custom -game directory (e.g. instrumented client.so profiling target)
+    client_trace: bool = False       # capture per-frame/HUD/particle CSV trace from instrumented client.so
+    perf: bool = False               # record user-space perf samples during measured pass windows
 
     @property
     def total_passes(self) -> int:
@@ -97,6 +102,8 @@ class PassResult:
     anchor_slack_ms: float | None    # upper bound on how far the frame log's clock anchor can be off
     frame_log: str | None
     vprof: dict | None = None        # parsed VPROF report when BenchSpec.vprof is enabled
+    client_trace: dict | None = None # parsed client.so trace + MangoHud spike correlation
+    perf: dict | None = None         # perf report top symbols when BenchSpec.perf is enabled
 
 
 @dataclass
@@ -281,8 +288,28 @@ def _first_demo(spec: BenchSpec, segment: int) -> str:
     return f"tf2bench_p{sum(s.passes for s in spec.segments[:segment - 1]) + 1}"
 
 
+def validate_game_dir(game_dir: Path | None) -> Path | None:
+    """Validate an optional custom ``-game`` directory for profiling launches."""
+    if game_dir is None:
+        return None
+    resolved = Path(game_dir).expanduser().resolve()
+    if not resolved.is_dir():
+        raise ConfigError(f"Custom game directory not found: {game_dir}")
+    if not (resolved / "gameinfo.txt").is_file():
+        raise ConfigError(f"Custom game directory is missing gameinfo.txt: {resolved}")
+    client_rel = Path("bin/x64/client.dll") if steam.IS_WINDOWS else Path("bin/linux64/client.so")
+    if not (resolved / client_rel).is_file():
+        raise ConfigError(f"Custom game directory is missing {client_rel}: {resolved}")
+    if resolved.name != "tf":
+        raise ConfigError(
+            f"Custom game directory basename must be 'tf' so retail TF2 demos pass COM_CheckGameDirectory "
+            f"(got {resolved.name!r} at {resolved})."
+        )
+    return resolved
+
+
 def build_overlay(ctx: Context, spec: BenchSpec, overlay: Path, header: demo_files.DemoHeader,
-                  start: int, end: int) -> None:
+                  start: int, end: int, *, trace_dir: Path | None = None) -> None:
     """Write the throwaway search-path directory that carries this launch's configurations."""
     cfg_dir = overlay / "cfg"
     (cfg_dir / "overrides").mkdir(parents=True)
@@ -345,17 +372,25 @@ def build_overlay(ctx: Context, spec: BenchSpec, overlay: Path, header: demo_fil
             if seek_target is not None:
                 pass_actions.append(demo_files.Action(20, f"demo_gototick {seek_target} 0 0"))
             pass_actions.append(demo_files.Action(start - PRE_TICKS, f"echo {markers.token('PRE', pass_index)}"))
+            start_cmds = [f"echo {markers.token('START', pass_index)}"]
+            end_cmds = [f"echo {markers.token('END', pass_index)}"]
+            if spec.client_trace and trace_dir is not None:
+                prefix = ctx.inst.sandbox_path(trace_dir / f"client_trace_p{pass_index}")
+                start_cmds.append(f"tf2bench_trace_start {prefix}")
+                end_cmds.insert(0, "tf2bench_trace_stop")
             if spec.vprof:
                 # Separate ticks are mandatory: vprof_* are DEFERRED_CON_COMMAND sharing one slot per frame.
                 pass_actions.append(demo_files.Action(start - 40, "vprof_on"))
-                pass_actions.append(demo_files.Action(start, f"echo {markers.token('START', pass_index)}; vprof_reset"))
-                pass_actions.append(demo_files.Action(end, f"echo {markers.token('END', pass_index)}; vprof_generate_report"))
+                start_cmds.append("vprof_reset")
+                end_cmds.append("vprof_generate_report")
+                pass_actions.append(demo_files.Action(start, "; ".join(start_cmds)))
+                pass_actions.append(demo_files.Action(end, "; ".join(end_cmds)))
                 pass_actions.append(demo_files.Action(end + 25, "vprof_generate_report_hierarchy"))
                 pass_actions.append(demo_files.Action(end + 50, "vprof_off"))
                 pass_actions.append(demo_files.Action(end + 70, "developer 1"))
             else:
-                pass_actions.append(demo_files.Action(start, f"echo {markers.token('START', pass_index)}"))
-                pass_actions.append(demo_files.Action(end, f"echo {markers.token('END', pass_index)}"))
+                pass_actions.append(demo_files.Action(start, "; ".join(start_cmds)))
+                pass_actions.append(demo_files.Action(end, "; ".join(end_cmds)))
                 # "developer 1" makes the engine print its own frame count when playback stops.
                 pass_actions.append(demo_files.Action(end + TAIL_TICKS // 2, "developer 1"))
             pass_actions.append(demo_files.Action(last, chain))
@@ -370,6 +405,24 @@ def preflight(ctx: Context, spec: BenchSpec) -> None:
         resolved = Path(mod).expanduser()
         if not (resolved.is_dir() or (resolved.is_file() and resolved.suffix.lower() == ".vpk")):
             raise ConfigError(f"Mod path must be an existing directory or .vpk file: {mod}")
+    validate_game_dir(spec.game_dir)
+    if spec.client_trace and spec.game_dir is None:
+        raise ConfigError("--client-trace requires --game-dir pointing to the instrumented client.so mod directory.")
+    if spec.perf:
+        if steam.IS_WINDOWS:
+            raise ConfigError("--perf is only supported on Linux.")
+        if shutil.which("perf") is None:
+            raise ConfigError("perf is not installed in PATH.")
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            try:
+                paranoid = int(Path("/proc/sys/kernel/perf_event_paranoid").read_text(encoding="utf-8").strip())
+            except (OSError, ValueError):
+                paranoid = None
+            if paranoid is not None and paranoid >= 2:
+                raise ConfigError(
+                    f"kernel.perf_event_paranoid is {paranoid}, which blocks unprivileged perf record; "
+                    "run 'sudo sysctl kernel.perf_event_paranoid=1' (or grant CAP_PERFMON) to use --perf."
+                )
     if not spec.segments or any(segment.passes < 1 for segment in spec.segments):
         raise ConfigError("Every segment needs at least one measured pass")
     first = spec.segments[0]
@@ -463,16 +516,28 @@ def run_launch(ctx: Context, spec: BenchSpec, session_dir: Path, progress: Progr
     nominal = (end - start) * tick
     preflight(ctx, spec)
 
+    game_dir = validate_game_dir(spec.game_dir)
     session_dir.mkdir(parents=True, exist_ok=True)
     control_name = f"tf2bench-{os.getpid()}-{int(time.time() * 1000) % 100000000}"
-    # Under Flatpak Steam we launch inside Steam's already-running sandbox, so stage files in its persistent home.
+    # Under Flatpak Steam stage in its persistent home; with a custom -game dir use a short /tmp dir
+    # so -game + -insert_search_path stays well below Source's 512-byte command-line limit.
     fp_home = ctx.inst.flatpak_home
-    work_dir = (fp_home / ".cache" / "tf2bench" / control_name) if fp_home is not None else session_dir
+    if fp_home is not None:
+        work_dir = fp_home / ".cache" / "tf2bench" / control_name
+    elif game_dir is not None and not steam.IS_WINDOWS:
+        work_dir = Path(tempfile.mkdtemp(prefix="tf2b-"))
+    else:
+        work_dir = session_dir
     work_dir.mkdir(parents=True, exist_ok=True)
     overlay = work_dir / launch.OVERLAY_MARK
     if overlay.exists():
         shutil.rmtree(overlay)
-    build_overlay(ctx, spec, overlay, header, start, end)
+    trace_dir = (work_dir / "trace") if spec.client_trace else None
+    if trace_dir is not None:
+        if trace_dir.exists():
+            shutil.rmtree(trace_dir)
+        trace_dir.mkdir(parents=True, exist_ok=True)
+    build_overlay(ctx, spec, overlay, header, start, end, trace_dir=trace_dir)
     extra_search_paths, temp_custom_dirs = stage_mods(spec.mods, work_dir, ctx.inst.tf_dir, control_name)
     try:
         frames_dir = work_dir / "mangohud"
@@ -495,14 +560,15 @@ def run_launch(ctx: Context, spec: BenchSpec, session_dir: Path, progress: Progr
             exec_cfg=RUN_CFG, extra_args=spec.extra_args,
             extra_env={**user_env, **silence, **mangohud.environment(ctx.inst.sandbox_path(config_path)),
                        **spec.extra_env},
-            extra_search_paths=extra_search_paths)
+            extra_search_paths=extra_search_paths, game_dir=game_dir)
     except BaseException:
         for temp_dir in temp_custom_dirs:
             shutil.rmtree(temp_dir, ignore_errors=True)
         if work_dir != session_dir:
             shutil.rmtree(work_dir, ignore_errors=True)
         raise
-    console_path = ctx.inst.tf_dir / CONSOLE_LOG
+    console_root = game_dir if game_dir is not None else ctx.inst.tf_dir
+    console_path = console_root / CONSOLE_LOG
     console_path.unlink(missing_ok=True)
 
     started_at, started_epoch = _utc_now(), time.time()
@@ -526,7 +592,27 @@ def run_launch(ctx: Context, spec: BenchSpec, session_dir: Path, progress: Progr
     overall_deadline = began + spec.startup_timeout + estimate_seconds(spec, header) + LOAD_SECONDS * (total + len(spec.segments))
     quiet_limit = max(spec.startup_timeout, pass_seconds + 2 * LOAD_SECONDS)
 
-    with _CleanupShield() as shield, guard.Guard(guard.guarded_files(ctx.inst.tf_dir), temp_dirs=temp_custom_dirs):
+    guarded = guard.guarded_files(ctx.inst.tf_dir)
+    if game_dir is not None and game_dir != ctx.inst.tf_dir:
+        guarded.extend(guard.guarded_files(game_dir))
+
+    active_perf: tuple[int, subprocess.Popen] | None = None
+
+    def stop_perf() -> None:
+        nonlocal active_perf
+        if active_perf is None:
+            return
+        _idx, proc = active_perf
+        active_perf = None
+        if proc.poll() is None:
+            try:
+                proc.send_signal(signal.SIGINT)
+                proc.wait(timeout=10.0)
+            except (OSError, subprocess.TimeoutExpired):
+                proc.kill()
+                proc.wait(timeout=3.0)
+
+    with _CleanupShield() as shield, guard.Guard(guarded, temp_dirs=temp_custom_dirs):
         game = launch.GameProcess(plan, ctx.inst, session_dir / "game.stdout", session_dir / "game.stderr")
         notify("launched", {"session": str(session_dir)})
         try:
@@ -563,7 +649,27 @@ def run_launch(ctx: Context, spec: BenchSpec, session_dir: Path, progress: Progr
                             command_sent[marker.index] = control.start_logging()
                         except (MeasurementError, OSError) as exc:
                             error = f"Could not start frame logging: {exc}"
+                    elif marker.kind == "START" and marker.index is not None:
+                        if spec.perf:
+                            stop_perf()
+                            pids = steam.game_pids(ctx.inst.game_root)
+                            if pids:
+                                perf_out = session_dir / f"perf_p{marker.index}.data"
+                                perf_err = session_dir / f"perf_p{marker.index}.stderr"
+                                try:
+                                    with perf_err.open("wb") as err_fp:
+                                        proc = subprocess.Popen(
+                                            ["perf", "record", "-e", "cycles:u", "-F", "997",
+                                             "-g", "--call-graph", "fp", "-p", str(pids[0]), "-o", str(perf_out)],
+                                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err_fp,
+                                        )
+                                    active_perf = (marker.index, proc)
+                                except OSError as exc:
+                                    warnings.append(f"pass {marker.index}: failed to start perf: {exc}")
+                            else:
+                                warnings.append(f"pass {marker.index}: could not find game PID for perf")
                     elif marker.kind == "END" and marker.index is not None:
+                        stop_perf()
                         pending_stop = (marker.index, marker.seen + 0.3)
                         notify("pass", {"index": marker.index, "of": total})
                     elif marker.kind == "DONE":
@@ -585,6 +691,7 @@ def run_launch(ctx: Context, spec: BenchSpec, session_dir: Path, progress: Progr
             raise
         finally:
             shield.engage()             # from here until the files are restored, nothing interrupts
+            stop_perf()
             control.close()
             stop_seconds = game.stop()
             tail.poll()
@@ -599,7 +706,7 @@ def run_launch(ctx: Context, spec: BenchSpec, session_dir: Path, progress: Progr
         if error is None:
             try:
                 passes = _analyze(tail, frames_dir, session_dir, spec, command_sent, confirmed, nominal, warnings,
-                                  start=start)
+                                  start=start, trace_dir=trace_dir)
             except Tf2benchError as exc:
                 error = str(exc)
     finally:
@@ -618,7 +725,7 @@ def run_launch(ctx: Context, spec: BenchSpec, session_dir: Path, progress: Progr
 
 def _analyze(tail: markers.LogTail, frames_dir: Path, out_dir: Path, spec: BenchSpec, command_sent: dict[int, float],
              confirmed: dict[int, float | None], nominal: float, warnings: list[str],
-             start: int = DEFAULT_START_TICK) -> list[PassResult]:
+             start: int = DEFAULT_START_TICK, trace_dir: Path | None = None) -> list[PassResult]:
     """Turn markers and frame logs into per-pass results, rejecting anything inconsistent."""
     files = mangohud.frame_log_files(frames_dir)
     engine = markers.engine_playback_reports(tail.text)
@@ -670,9 +777,52 @@ def _analyze(tail: markers.LogTail, frames_dir: Path, out_dir: Path, spec: Bench
                 (out_dir / f"vprof_p{index}.json").write_text(json.dumps(pass_vprof, indent=1), encoding="utf-8")
             else:
                 warnings.append(f"pass {index}: VPROF was requested but no report was found in console.log")
+        pass_client_trace: dict | None = None
+        if spec.client_trace and trace_dir is not None:
+            raw_frames = trace_dir / f"client_trace_p{index}.csv"
+            raw_hud = trace_dir / f"client_trace_p{index}.hud.csv"
+            raw_part = trace_dir / f"client_trace_p{index}.particles.csv"
+            raw_models = trace_dir / f"client_trace_p{index}.models.csv"
+            raw_ents = trace_dir / f"client_trace_p{index}.entities.csv"
+            if raw_frames.is_file():
+                try:
+                    ct_rep = client_trace.build_report(
+                        raw_frames,
+                        raw_hud if raw_hud.is_file() else None,
+                        raw_part if raw_part.is_file() else None,
+                        models_path=raw_models if raw_models.is_file() else None,
+                        entities_path=raw_ents if raw_ents.is_file() else None,
+                        mangohud_elapsed=log.elapsed,
+                        anchor_s=anchor,
+                    )
+                    pass_client_trace = ct_rep.to_json()
+                    packed_trace = out_dir / f"client_trace_p{index}.csv.gz"
+                    with raw_frames.open("rb") as src_fp, gzip.open(packed_trace, "wb", compresslevel=6) as dst_fp:
+                        shutil.copyfileobj(src_fp, dst_fp)
+                    for aux in (raw_hud, raw_part, raw_models, raw_ents):
+                        if aux.is_file():
+                            shutil.copyfile(aux, out_dir / aux.name)
+                    (out_dir / f"client_trace_p{index}.json").write_text(
+                        json.dumps(pass_client_trace, indent=1), encoding="utf-8",
+                    )
+                except Tf2benchError as exc:
+                    warnings.append(f"pass {index}: client trace parse failed: {exc}")
+            else:
+                warnings.append(
+                    f"pass {index}: --client-trace was requested but {raw_frames.name} was not created "
+                    "(is --game-dir using the instrumented client.so?)"
+                )
+        pass_perf: dict | None = None
+        if spec.perf:
+            perf_data = out_dir / f"perf_p{index}.data"
+            pass_perf = client_trace.summarize_perf(perf_data, out_dir / f"perf_p{index}.txt")
+            if pass_perf is None:
+                warnings.append(f"pass {index}: --perf was requested but perf report produced no output")
         results.append(PassResult(index, spec.segment_of(index), metrics, telemetry, window_seconds, nominal,
-                                  engine_fps, slack, packed.name, pass_vprof))
+                                  engine_fps, slack, packed.name, pass_vprof, pass_client_trace, pass_perf))
     shutil.rmtree(frames_dir, ignore_errors=True)
+    if trace_dir is not None:
+        shutil.rmtree(trace_dir, ignore_errors=True)
     return results
 
 

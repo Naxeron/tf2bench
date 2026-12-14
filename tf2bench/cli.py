@@ -17,7 +17,7 @@ from pathlib import Path
 import tomllib
 from importlib import resources
 
-from . import (__version__, bench, demo as demo_files, guard, launch, loadtime,
+from . import (__version__, bench, client_trace, demo as demo_files, guard, launch, loadtime,
                protocol, report, space, stats, steam, timelog, vprof)
 from .capture import mangohud
 from .errors import ConfigError, Tf2benchError
@@ -49,6 +49,28 @@ def resolve_demo(value: str | None) -> Path:
     if found is None:
         raise ConfigError(f"No demo given and demos/{DEFAULT_DEMO_NAME} is missing. Pass --demo PATH.")
     return found.resolve()
+
+
+def resolve_game_dir(raw: str | None, *, require_prof: bool = False) -> Path | None:
+    if raw:
+        if raw.lower() == "auto":
+            found = client_trace.default_prof_game_dir()
+            if found is None:
+                raise ConfigError(
+                    "Could not auto-locate instrumented profiling mod dir (tf2bench_prof/tf). "
+                    "Build it with source-sdk-2013/src/build_tf2bench_prof.sh or pass --game-dir PATH."
+                )
+            return found
+        return Path(raw).expanduser().resolve()
+    if require_prof:
+        found = client_trace.default_prof_game_dir()
+        if found is None:
+            raise ConfigError(
+                "--client-trace needs the instrumented client.so profiling mod dir. "
+                "Build it with source-sdk-2013/src/build_tf2bench_prof.sh or pass --game-dir PATH."
+            )
+        return found
+    return None
 
 
 def parse_pairs(items: list[str] | None, what: str) -> dict[str, str]:
@@ -231,11 +253,14 @@ def cmd_run(args: argparse.Namespace) -> int:
         launch_args, launch_env = None, None
     segment = bench.Segment(overrides, parse_pairs(args.cvar, "--cvar"), args.passes)
     mods = tuple(Path(p).expanduser().resolve() for p in (args.mod or []))
+    want_trace = bool(args.client_trace)
+    game_dir = resolve_game_dir(args.game_dir, require_prof=want_trace)
     spec = bench.BenchSpec(
         demo=resolve_demo(args.demo), segments=(segment,), warmup_scale=args.warmup_scale,
         start_tick=args.start_tick, end_tick=args.end_tick, mute=args.mute, launch_args=launch_args,
         launch_env=launch_env, extra_args=tuple(shlex.split(args.extra_args or "")),
-        extra_env=parse_pairs(args.env, "--env"), mods=mods, vprof=bool(args.vprof))
+        extra_env=parse_pairs(args.env, "--env"), mods=mods, vprof=bool(args.vprof),
+        game_dir=game_dir, client_trace=want_trace, perf=bool(args.perf))
     out_dir = new_out_dir("run", args.out)
     result = bench.run_benchmark(ctx, spec, out_dir, launches=args.launches, progress=progress_printer)
     payload = protocol.metric_object(result, ctx)
@@ -258,6 +283,14 @@ def cmd_run(args: argparse.Namespace) -> int:
             if first_vprof:
                 rep = _vprof_from_json(first_vprof)
                 print("\n" + vprof.format_report(rep, top=20))
+        if want_trace:
+            first_ct = next((p.client_trace for lr in result.good for p in lr.passes if p.client_trace), None)
+            if first_ct:
+                print("\n" + client_trace.format_report(client_trace.ClientTraceReport.from_json(first_ct), top=15))
+        if args.perf:
+            first_perf = next((p.perf for lr in result.good for p in lr.passes if p.perf), None)
+            if first_perf:
+                print("\n" + client_trace.format_perf_summary(first_perf, top=20))
         print(f"\nartifacts: {out_dir}")
     return 1 if failed else 0
 
@@ -294,9 +327,30 @@ def _load_vprof_path(path: Path) -> vprof.VprofReport:
 
 def cmd_profile(args: argparse.Namespace) -> int:
     if args.diff:
-        base_rep = _load_vprof_path(Path(args.diff[0]))
-        cand_rep = _load_vprof_path(Path(args.diff[1]))
-        print(vprof.format_diff(base_rep, cand_rep, by=args.by, limit=args.top))
+        printed = False
+        if args.client_trace:
+            base_ct = client_trace.load_path(Path(args.diff[0]))
+            cand_ct = client_trace.load_path(Path(args.diff[1]))
+            print(client_trace.format_diff(base_ct, cand_ct, top=args.top))
+            return 0
+        try:
+            base_rep = _load_vprof_path(Path(args.diff[0]))
+            cand_rep = _load_vprof_path(Path(args.diff[1]))
+            print(vprof.format_diff(base_rep, cand_rep, by=args.by, limit=args.top))
+            printed = True
+        except ConfigError:
+            pass
+        try:
+            base_ct = client_trace.load_path(Path(args.diff[0]))
+            cand_ct = client_trace.load_path(Path(args.diff[1]))
+            if printed:
+                print()
+            print(client_trace.format_diff(base_ct, cand_ct, top=args.top))
+            printed = True
+        except ConfigError:
+            pass
+        if not printed:
+            raise ConfigError(f"No VPROF or client_trace reports found in {args.diff[0]} and {args.diff[1]}")
         return 0
     ctx = bench.Context.discover()
     recovered = guard.recover()
@@ -312,12 +366,19 @@ def cmd_profile(args: argparse.Namespace) -> int:
     else:
         launch_args, launch_env = None, None
     mods = tuple(Path(p).expanduser().resolve() for p in (args.mod or []))
+    want_trace = bool(args.client_trace)
+    want_perf = bool(args.perf)
+    want_vprof = not bool(args.no_vprof)
+    if not (want_vprof or want_trace or want_perf):
+        raise ConfigError("Nothing to profile: enable VPROF (default), --client-trace, or --perf.")
+    game_dir = resolve_game_dir(args.game_dir, require_prof=want_trace)
     segment = bench.Segment(overrides, parse_pairs(args.cvar, "--cvar"), passes=1)
     spec = bench.BenchSpec(
         demo=resolve_demo(args.demo), segments=(segment,), warmup_scale=args.warmup_scale,
         start_tick=args.start_tick, end_tick=args.end_tick, mute=args.mute, launch_args=launch_args,
         launch_env=launch_env, extra_args=tuple(shlex.split(args.extra_args or "")),
-        extra_env=parse_pairs(args.env, "--env"), mods=mods, vprof=True)
+        extra_env=parse_pairs(args.env, "--env"), mods=mods, vprof=want_vprof,
+        game_dir=game_dir, client_trace=want_trace, perf=want_perf)
     out_dir = new_out_dir("profile", args.out)
     result = bench.run_benchmark(ctx, spec, out_dir, launches=1, progress=progress_printer)
     for lr in result.launches:
@@ -326,13 +387,22 @@ def cmd_profile(args: argparse.Namespace) -> int:
         if not lr.ok:
             log(f"launch failed: {lr.error}")
             return 1
-    pass_vprof = result.good[0].passes[0].vprof if result.good and result.good[0].passes else None
-    if not pass_vprof:
+    first_pass = result.good[0].passes[0] if result.good and result.good[0].passes else None
+    if first_pass is None:
+        log("error: profile launch returned no measured passes")
+        return 1
+    if want_vprof and not first_pass.vprof:
         log("error: VPROF report was not captured")
         return 1
-    rep = _vprof_from_json(pass_vprof)
     print_run_table(result, ctx)
-    print("\n" + vprof.format_report(rep, top=args.top))
+    if first_pass.vprof:
+        rep = _vprof_from_json(first_pass.vprof)
+        print("\n" + vprof.format_report(rep, top=args.top))
+    if first_pass.client_trace:
+        ct = client_trace.ClientTraceReport.from_json(first_pass.client_trace)
+        print("\n" + client_trace.format_report(ct, top=args.top))
+    if first_pass.perf:
+        print("\n" + client_trace.format_perf_summary(first_pass.perf, top=args.top))
     print(f"\nartifacts: {out_dir}")
     return 0
 
@@ -778,6 +848,7 @@ def cmd_loadtime_run(args: argparse.Namespace) -> int:
     else:
         launch_args, launch_env = None, None
     mods = tuple(Path(p).expanduser().resolve() for p in (args.mod or []))
+    game_dir = resolve_game_dir(args.game_dir)
     spec = loadtime.LoadSpec(
         demos=_resolve_load_demos(args.demo, bool(args.startup_only)),
         reloads=args.reloads,
@@ -793,6 +864,7 @@ def cmd_loadtime_run(args: argparse.Namespace) -> int:
         extra_args=tuple(shlex.split(args.extra_args or "")),
         extra_env=parse_pairs(args.env, "--env"),
         menu_wait_frames=args.menu_wait,
+        game_dir=game_dir,
     )
     out_dir = new_out_dir("loadtime", args.out)
     result = loadtime.run_load_benchmark(ctx, spec, out_dir, launches=args.launches, progress=_loadtime_progress)
@@ -851,12 +923,14 @@ def cmd_loadtime_compare(args: argparse.Namespace) -> int:
         base_launch_env = cand_launch_env = None
 
     demos = _resolve_load_demos(args.demo, bool(args.startup_only))
+    game_dir = resolve_game_dir(args.game_dir)
     base_spec = loadtime.LoadSpec(
         demos=demos, reloads=args.reloads, startup_only=bool(args.startup_only),
         keep_preloader=bool(args.keep_preloader), profile=bool(args.profile),
         overrides=base_set, cvars=base_cvars, mods=base_mods, mute=bool(args.mute),
         launch_args=base_launch_args, launch_env=base_launch_env,
         extra_args=base_extra, extra_env=base_env, menu_wait_frames=args.menu_wait,
+        game_dir=game_dir,
     )
     cand_spec = loadtime.LoadSpec(
         demos=demos, reloads=args.reloads, startup_only=bool(args.startup_only),
@@ -864,6 +938,7 @@ def cmd_loadtime_compare(args: argparse.Namespace) -> int:
         overrides=cand_set, cvars=cand_cvars, mods=cand_mods, mute=bool(args.mute),
         launch_args=cand_launch_args, launch_env=cand_launch_env,
         extra_args=cand_extra, extra_env=cand_env, menu_wait_frames=args.menu_wait,
+        game_dir=game_dir,
     )
     out_dir = new_out_dir("loadtime-compare", args.out)
     payload = loadtime.compare_loadtimes(
@@ -937,6 +1012,12 @@ def build_parser() -> argparse.ArgumentParser:
                      help="mod directory or .vpk file mounted ahead of tf/custom and base VPKs; repeatable")
     run.add_argument("--vprof", action="store_true",
                      help="capture Source VPROF CPU breakdown during measured passes (adds slight overhead)")
+    run.add_argument("--game-dir", metavar="PATH",
+                     help="custom -game directory (e.g. instrumented client.so profiling target, or 'auto')")
+    run.add_argument("--client-trace", action="store_true",
+                     help="capture per-frame/HUD/particle trace from instrumented client.so (implies --game-dir auto)")
+    run.add_argument("--perf", action="store_true",
+                     help="record user-space perf samples during measured pass windows (Linux)")
     run.add_argument("--json", action="store_true", help="print only the metric object on stdout")
     run.add_argument("--out", help="directory for artifacts (default: results/run-<time>)")
     run.set_defaults(func=cmd_run)
@@ -953,6 +1034,14 @@ def build_parser() -> argparse.ArgumentParser:
     prof.add_argument("--launch-options", help="replace Steam launch options for this run")
     prof.add_argument("--extra-args", help="extra game arguments")
     prof.add_argument("--env", action="append", metavar="NAME=VALUE", help="environment variable; repeatable")
+    prof.add_argument("--game-dir", metavar="PATH",
+                      help="custom -game directory (e.g. instrumented client.so profiling target, or 'auto')")
+    prof.add_argument("--client-trace", action="store_true",
+                      help="capture per-frame/HUD/particle trace from instrumented client.so (implies --game-dir auto)")
+    prof.add_argument("--perf", action="store_true",
+                      help="record user-space perf cycles:u profile during the measured window (Linux)")
+    prof.add_argument("--no-vprof", action="store_true",
+                      help="skip Source VPROF capture (useful with --client-trace or --perf for minimal overhead)")
     prof.add_argument("--top", type=int, default=25, help="number of top scopes to display (default 25)")
     prof.add_argument("--diff", nargs=2, metavar=("BASE", "CAND"),
                       help="diff two existing profile dirs/files instead of running the game")
@@ -1041,6 +1130,8 @@ def build_parser() -> argparse.ArgumentParser:
     lt_run.add_argument("--launch-options", help="replace Steam launch options for this run")
     lt_run.add_argument("--extra-args", help="extra game arguments (use --extra-args=-flag for leading dash)")
     lt_run.add_argument("--env", action="append", metavar="NAME=VALUE", help="environment variable; repeatable")
+    lt_run.add_argument("--game-dir", metavar="PATH",
+                        help="custom -game directory (e.g. instrumented client.so profiling target, or 'auto')")
     lt_run.add_argument("--top", type=int, default=10, help="top single-step startup gaps to print with --profile")
     lt_run.add_argument("--json", action="store_true", help="print schedbench-compatible JSON on stdout")
     lt_run.add_argument("--out", help="directory for artifacts (default: results/loadtime-<time>)")
@@ -1068,6 +1159,8 @@ def build_parser() -> argparse.ArgumentParser:
     lt_cmp.add_argument("--mod", action="append", metavar="PATH", help="candidate mod dir/.vpk; repeatable")
     lt_cmp.add_argument("--extra-args", help="candidate extra args (appended to baseline)")
     lt_cmp.add_argument("--env", action="append", metavar="NAME=VALUE", help="candidate env var; repeatable")
+    lt_cmp.add_argument("--game-dir", metavar="PATH",
+                        help="custom -game directory for both sides (or 'auto')")
     lt_cmp.add_argument("--json", action="store_true", help="print comparison JSON on stdout")
     lt_cmp.add_argument("--out", help="directory for artifacts (default: results/loadtime-compare-<time>)")
     lt_cmp.set_defaults(func=cmd_loadtime_compare)

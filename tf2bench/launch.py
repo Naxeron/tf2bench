@@ -136,18 +136,21 @@ def _restricted_cpus() -> str | None:
 def plan_launch(inst: steam.Installation, *, overlay: Path, session_dir: Path, user_args: Sequence[str],
                 console_log: str, exec_cfg: str, extra_args: Sequence[str] = (),
                 extra_env: dict[str, str] | None = None, bus_name: str | None = None,
-                extra_search_paths: Sequence[Path] = ()) -> LaunchPlan:
+                extra_search_paths: Sequence[Path] = (), game_dir: Path | None = None) -> LaunchPlan:
     """Build the command that starts one benchmark launch."""
     overlay_in = inst.sandbox_path(overlay)
     all_search = [overlay_in, *(inst.sandbox_path(p) for p in extra_search_paths)]
     if any("," in str(p) for p in all_search):
         raise ConfigError("Search path cannot contain commas (-insert_search_path uses ',' as delimiter)")
     search_arg = ",".join(str(p) for p in all_search)
-    game_args = ["-steam", *user_args, "-insecure", "-insert_search_path", search_arg,
+    game_dir_in = inst.sandbox_path(game_dir) if game_dir is not None else None
+    game_selector = ["-game", str(game_dir_in)] if game_dir_in is not None else []
+    game_args = [*game_selector, "-steam", *user_args, "-insecure", "-insert_search_path", search_arg,
                  "+con_logfile", console_log, "+exec", exec_cfg, *extra_args]
     # Source's tier0/commandline.cpp rejects full command lines >= 512 bytes with exit code 255.
     exe_in = inst.sandbox_path(inst.executable)
-    approx_cmdline = " ".join([str(exe_in), "-game", "tf", *game_args])
+    approx_parts = [str(exe_in), *([] if game_selector else ["-game", "tf"]), *game_args]
+    approx_cmdline = " ".join(approx_parts)
     if len(approx_cmdline.encode("utf-8")) >= SOURCE_CMDLINE_MAX:
         raise ConfigError(
             f"TF2 command line is {len(approx_cmdline.encode('utf-8'))} bytes "
@@ -155,13 +158,15 @@ def plan_launch(inst: steam.Installation, *, overlay: Path, session_dir: Path, u
         )
     env = {"SteamAppId": str(steam.TF2_APPID), "SteamGameId": str(steam.TF2_APPID), **(extra_env or {})}
     if steam.IS_WINDOWS:
-        return LaunchPlan([str(inst.executable), "-game", "tf", *game_args], env, cwd=inst.game_root,
+        win_args = [*game_args] if game_selector else ["-game", "tf", *game_args]
+        return LaunchPlan([str(inst.executable), *win_args], env, cwd=inst.game_root,
                           marker=str(overlay_in))
     if inst.sniper_dir is None:
         raise ConfigError("The Steam Linux Runtime 3.0 (sniper) is not installed; Steam installs it with TF2.")
     script = inst.game_root / "tf.sh"
     if not script.is_file():
         raise ConfigError(f"{script} is missing; is this a current Team Fortress 2 install?")
+    extra_fs = [f"--filesystem={game_dir_in}"] if game_dir_in is not None else []
     if inst.is_flatpak:
         client = inst.launch_client
         if client is None:
@@ -188,11 +193,12 @@ def plan_launch(inst: steam.Installation, *, overlay: Path, session_dir: Path, u
             "--",
             str(sniper_run),
             f"--filesystem={session_in}",
+            *extra_fs,
             "--",
             *inner_cmd,
         ]
         return LaunchPlan(argv, env, unset=UNSET_ENV, cwd=inst.game_root, marker=str(overlay_in))
-    argv = [str(inst.sniper_dir / "run"), f"--filesystem={session_dir}", "--", str(script), *game_args]
+    argv = [str(inst.sniper_dir / "run"), f"--filesystem={session_dir}", *extra_fs, "--", str(script), *game_args]
     # tf.sh picks the 64-bit binary by looking for tf/bin/linux64 relative to the working directory.
     return LaunchPlan(argv, env, unset=UNSET_ENV, cwd=inst.game_root, marker=str(overlay_in))
 

@@ -20,6 +20,7 @@ _MAP_FINISH_RE = re.compile(r"Map_LoadModel:\s*Finish\s*-\s*loading took\s+([0-9
 _FLOAT_TAIL_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?)(?:\s+-\w+)?\s*$")
 _INFO_VDF_RE = re.compile(r"^KeyValues::LoadFromFile\((.+[/\\]info\.vdf)\):\s*End\s*/\s*(Success|FileNotFound)$")
 _VMT_MISS_RE = re.compile(r"^KeyValues::LoadFromFile\((?:GAME/)?materials/([^)]+\.vmt)\):\s*End\s*/\s*FileNotFound$")
+_CLIENT_PHASE_RE = re.compile(r"^TF2BENCH_CLIENT:\s*([^:]+):\s*(Start|End)$")
 
 # Ordered startup phase keys and human labels for tables and diffs.
 STARTUP_PHASE_LABELS: tuple[tuple[str, str], ...] = (
@@ -108,6 +109,7 @@ class StartupBreakdown:
     info_vdf_found: int = 0
     info_vdf_missing: int = 0
     vguipreload_vmt_loads: int = 0
+    client_phases: dict[str, float] = field(default_factory=dict)
 
     def to_json(self) -> dict:
         return asdict(self)
@@ -141,6 +143,7 @@ class DemoLoadBreakdown:
     vmt_misses: int = 0
     doubled_vmt_misses: int = 0
     model_loads: int = 0
+    client_phases: dict[str, float] = field(default_factory=dict)
 
     def to_json(self) -> dict:
         return asdict(self)
@@ -229,6 +232,22 @@ def _is_doubled_material_path(rel_vmt: str) -> bool:
                 if parts[pos:pos + width] == prefix:
                     return True
     return False
+
+
+def _extract_client_phases(entries: list[TimelogEntry], start: int, end: int) -> dict[str, float]:
+    """Sum ``TF2BENCH_CLIENT: <phase>: Start`` .. ``End`` intervals inside ``entries[start:end]``."""
+    starts: dict[str, float] = {}
+    totals: dict[str, float] = {}
+    for entry in entries[max(0, start):min(len(entries), end)]:
+        m = _CLIENT_PHASE_RE.match(entry.message)
+        if not m:
+            continue
+        phase, kind = m.group(1).strip(), m.group(2)
+        if kind == "Start":
+            starts[phase] = entry.elapsed
+        elif kind == "End" and phase in starts:
+            totals[phase] = round(totals.get(phase, 0.0) + max(0.0, entry.elapsed - starts.pop(phase)), 6)
+    return totals
 
 
 def _extract_startup(entries: list[TimelogEntry], startup_end: int) -> tuple[StartupBreakdown, list[TopStep]]:
@@ -344,6 +363,8 @@ def _extract_startup(entries: list[TimelogEntry], startup_end: int) -> tuple[Sta
             sb.reload_font_glyphs_s += max(0.0, entry.elapsed - font_start)
             sb.reload_font_glyphs_calls += 1
             font_start = None
+
+    sb.client_phases = _extract_client_phases(entries, 0, startup_end)
 
     top_raw = sorted(range(startup_end), key=lambda i: entries[i].delta, reverse=True)[:15]
     top_steps = [
@@ -486,6 +507,7 @@ def _extract_demo_loads(entries: list[TimelogEntry]) -> tuple[int, list[DemoLoad
         dl.engine_model_world_s = delta_counter("model_world")
         dl.engine_model_materials_s = delta_counter("model_materials")
         dl.engine_model_vcollide_async_s = delta_counter("model_vcollide_async")
+        dl.client_phases = _extract_client_phases(entries, start_idx, end_idx + 1)
         loads.append(dl)
 
     return starts[0], loads
@@ -526,6 +548,10 @@ def format_report(report: TimelogReport, *, top_steps: int = 8) -> str:
         f"vguipreload VMT loads={sb.vguipreload_vmt_loads}; "
         f"ReloadFontGlyphs={sb.reload_font_glyphs_s * 1000.0:.1f} ms ({sb.reload_font_glyphs_calls} calls)"
     )
+    if sb.client_phases:
+        lines.append("\n  Instrumented client.so startup phases:")
+        for phase, sec in sb.client_phases.items():
+            lines.append(f"    {phase:<46} {sec:>8.3f}s")
 
     for dl in report.demo_loads:
         tag = "cold" if dl.index == 1 else f"load #{dl.index}"
@@ -540,6 +566,10 @@ def format_report(report: TimelogReport, *, top_steps: int = 8) -> str:
             f"  diagnostics: model loads={dl.model_loads}, VMT FileNotFound={dl.vmt_misses} "
             f"(doubled-path misses={dl.doubled_vmt_misses})"
         )
+        if dl.client_phases:
+            lines.append("  Instrumented client.so level-init phases:")
+            for phase, sec in dl.client_phases.items():
+                lines.append(f"    {phase:<46} {sec:>8.3f}s")
 
     if top_steps > 0 and report.top_startup_steps:
         lines.append(f"\nTop {min(top_steps, len(report.top_startup_steps))} single-step startup gaps:")
@@ -568,6 +598,15 @@ def format_diff(base: TimelogReport, cand: TimelogReport) -> str:
         f"  diagnostics: info.vdf missing {base.startup.info_vdf_missing} -> {cand.startup.info_vdf_missing}, "
         f"vguipreload VMTs {base.startup.vguipreload_vmt_loads} -> {cand.startup.vguipreload_vmt_loads}"
     )
+    all_startup_cli = list(dict.fromkeys([*base.startup.client_phases, *cand.startup.client_phases]))
+    if all_startup_cli:
+        lines.append("  Instrumented client.so startup phases:")
+        for phase in all_startup_cli:
+            b_num = base.startup.client_phases.get(phase, 0.0)
+            c_num = cand.startup.client_phases.get(phase, 0.0)
+            delta = c_num - b_num
+            pct = f"{(delta / b_num) * 100.0:+7.1f}%" if b_num > 0.0005 else "     n/a"
+            lines.append(f"    {phase:<44} {b_num:>7.3f}s {c_num:>7.3f}s {delta:>+8.3f}s {pct}")
 
     n_loads = min(len(base.demo_loads), len(cand.demo_loads))
     for i in range(n_loads):
@@ -589,6 +628,15 @@ def format_diff(base: TimelogReport, cand: TimelogReport) -> str:
             f"  diagnostics: VMT misses {b_dl.vmt_misses} -> {c_dl.vmt_misses} "
             f"(doubled {b_dl.doubled_vmt_misses} -> {c_dl.doubled_vmt_misses})"
         )
+        all_dl_cli = list(dict.fromkeys([*b_dl.client_phases, *c_dl.client_phases]))
+        if all_dl_cli:
+            lines.append("  Instrumented client.so level-init phases:")
+            for phase in all_dl_cli:
+                b_num = b_dl.client_phases.get(phase, 0.0)
+                c_num = c_dl.client_phases.get(phase, 0.0)
+                delta = c_num - b_num
+                pct = f"{(delta / b_num) * 100.0:+7.1f}%" if b_num > 0.0005 else "     n/a"
+                lines.append(f"    {phase:<44} {b_num:>7.3f}s {c_num:>7.3f}s {delta:>+8.3f}s {pct}")
 
     return "\n".join(lines)
 
